@@ -245,6 +245,16 @@ extern "C" fn on_blink_tick(ctx: *mut c_void) {
     });
 }
 
+/// One-shot follow-up after a tab/window was shown but its occlusion state hadn't caught up yet.
+extern "C" fn on_show_retry(ctx: *mut c_void) {
+    with_win(ctx as u64, |st| {
+        if !st.shrunk { return; } // something already redrew it
+        // A key window that is on screen is showing, whatever occlusionState still says.
+        let force = st.window.isKeyWindow() && st.window.isVisible();
+        st.redraw_inner(force);
+    });
+}
+
 extern "C" fn on_deferred_draw(ctx: *mut c_void) {
     with_win(ctx as u64, |st| { st.draw_pending = false; st.redraw(); });
 }
@@ -387,6 +397,17 @@ impl Win {
     }
 
     fn redraw(&mut self) { self.redraw_inner(false); }
+
+    /// Redraw because the window just became key or its occlusion changed. A native tab switch can
+    /// deliver these before AppKit marks the window Visible, which would skip the draw and leave the
+    /// shrunk 1x1 drawable stretched on screen; so retry once on the next main-queue turn.
+    fn redraw_on_show(&mut self) {
+        let before = self.frames;
+        self.redraw();
+        if self.frames == before && self.shrunk {
+            unsafe { dispatch_async_f(&_dispatch_main_q, self.id as *mut c_void, on_show_retry); }
+        }
+    }
 
     fn redraw_inner(&mut self, force: bool) {
         self.last_draw = std::time::Instant::now();
@@ -1198,7 +1219,7 @@ define_class!(
             with_win(self.ivars().get(), |w| {
                 w.blink_on = true;
                 if w.agent_unseen { w.agent_unseen = false; w.update_agent_dot(); }
-                w.redraw();
+                w.redraw_on_show();
             });
             if let Some(mtm) = MainThreadMarker::new() { refresh_tab_numbers(mtm); } // also catches reordering
         }
@@ -1210,7 +1231,7 @@ define_class!(
 
         #[unsafe(method(windowDidChangeOcclusionState:))]
         fn window_occlusion_changed(&self, _n: &NSNotification) {
-            with_win(self.ivars().get(), |w| w.redraw());
+            with_win(self.ivars().get(), |w| w.redraw_on_show());
         }
     }
 );
