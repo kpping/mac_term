@@ -38,7 +38,7 @@ func render(_ px: Int) -> Data {
     g.strokePath()
     // Cursor block
     g.setFillColor(col(0xdcdcdc))
-    g.addPath(CGPath(roundedRect: CGRect(x: 575 * k, y: 432 * k, width: 150 * k, height: 44 * k),
+    g.addPath(CGPath(roundedRect: CGRect(x: 560 * k, y: 398 * k, width: 170 * k, height: 38 * k),
         cornerWidth: 11 * k, cornerHeight: 11 * k, transform: nil))
     g.fillPath()
     g.restoreGState()
