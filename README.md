@@ -109,18 +109,20 @@ text weight (`gamma`) are still constants in `src/gpu.rs`.
 and energy while it runs, so mTerm and iTerm2 can be compared. Energy needs root:
 `sudo bash bench/profile.sh <label> <seconds> <pid>...`.
 
-Results on one MacBook Pro (single run each, not identical window sizes; energy impact is
-Apple's per-process estimate from `powermetrics`). The workload is the four flood phases plus
-idle time, sampled for 45 s:
+Results on one MacBook Pro (Apple M1 Pro, macOS 27.2.1), single run each, not identical window
+sizes. Tested versions: mTerm 0.2.0 (build 20, commit 90a01ac) and iTerm2 3.7.9. The workload is
+the four flood phases plus idle time, sampled for 40 s (CPU time and memory are summed over the
+terminal's own process; the phase times are wall-clock):
 
 | | mTerm | iTerm2 |
 | --- | --- | --- |
-| Energy impact (summed) | 2,517 | 16,092 |
-| CPU time | 1.46 s | 6.97 s |
-| Peak memory | 38 MB | 121 MB |
-| Interrupt wakeups (summed) | 175 | 1,013 |
-| Idle energy impact per second (median) | 0.01 | 1.31 |
-| `seq` / colored / Thai+CJK / `yes` | 2.57 / 0.57 / 0.22 / 0.79 s | 2.15 / 0.60 / 0.61 / 0.95 s |
+| CPU time | 1.18 s | 6.79 s |
+| Busiest second (CPU-s/s) | 0.55 | 1.53 |
+| Peak memory | 48 MB | 134 MB |
+| `seq` flood | 1.15 s | 2.11 s |
+| Colored (SGR) | 0.28 s | 0.60 s |
+| Thai + CJK | 0.14 s | 0.61 s |
+| Scrolling (`yes`) | 0.41 s | 0.94 s |
 
 ## Layout
 
