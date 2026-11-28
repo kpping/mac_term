@@ -30,17 +30,12 @@ func render(_ px: Int) -> Data {
         let d = 44 * k
         g.fillEllipse(in: CGRect(x: (188 + CGFloat(i) * 78) * k, y: 800 * k, width: d, height: d))
     }
-    // Prompt chevron
-    g.setStrokeColor(col(0x58e790)); g.setLineWidth(46 * k); g.setLineCap(.round); g.setLineJoin(.round)
-    g.move(to: CGPoint(x: 344 * k, y: 585 * k))
-    g.addLine(to: CGPoint(x: 439 * k, y: 520 * k))
-    g.addLine(to: CGPoint(x: 344 * k, y: 455 * k))
+    // Centered tilde: two cubics, point-symmetric about the icon center (512, 512).
+    g.setStrokeColor(col(0x58e790)); g.setLineWidth(64 * k); g.setLineCap(.round); g.setLineJoin(.round)
+    g.move(to: CGPoint(x: 292 * k, y: 478 * k))
+    g.addCurve(to: CGPoint(x: 512 * k, y: 512 * k), control1: CGPoint(x: 336 * k, y: 598 * k), control2: CGPoint(x: 450 * k, y: 598 * k))
+    g.addCurve(to: CGPoint(x: 732 * k, y: 546 * k), control1: CGPoint(x: 574 * k, y: 426 * k), control2: CGPoint(x: 688 * k, y: 426 * k))
     g.strokePath()
-    // Cursor block
-    g.setFillColor(col(0xdcdcdc))
-    g.addPath(CGPath(roundedRect: CGRect(x: 534 * k, y: 398 * k, width: 170 * k, height: 38 * k),
-        cornerWidth: 11 * k, cornerHeight: 11 * k, transform: nil))
-    g.fillPath()
     g.restoreGState()
     return rep.representation(using: .png, properties: [:])!
 }
