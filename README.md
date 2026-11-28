@@ -74,4 +74,8 @@ and energy while it runs, so mTerm and iTerm2 can be compared.
 
 ## Status
 
-Early and personal. It has no license yet, no splits, no session restore, and no scrollbar.
+Early and personal. No splits, no session restore, and no scrollbar.
+
+## License
+
+[MIT](LICENSE)
