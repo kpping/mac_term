@@ -6,6 +6,9 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CursorShape { Block, Bar, Underline }
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     /// Font family; None = the system monospaced font.
@@ -28,6 +31,12 @@ pub struct Config {
     pub bold_color: u32,
     /// ANSI colors 0-15.
     pub ansi: [u32; 16],
+    pub cursor_style: CursorShape,
+    pub cursor_blink: bool,
+    /// None = the block cursor swaps the cell's colors and bar/underline use the foreground.
+    pub cursor_color: Option<u32>,
+    /// Text color under a block cursor; None = the cell's own background.
+    pub cursor_text: Option<u32>,
 }
 
 pub const DEFAULT_ANSI: [u32; 16] = [
@@ -51,6 +60,10 @@ impl Default for Config {
             selection_fg: 0x000000,
             bold_color: 0xffffff,
             ansi: DEFAULT_ANSI,
+            cursor_style: CursorShape::Block,
+            cursor_blink: false,
+            cursor_color: None,
+            cursor_text: None,
         }
     }
 }
@@ -111,6 +124,15 @@ impl Config {
             "selection_background" => self.selection_bg = color(v)?,
             "selection_foreground" => self.selection_fg = color(v)?,
             "bold_color" => self.bold_color = color(v)?,
+            "cursor_style" => self.cursor_style = match v.to_ascii_lowercase().as_str() {
+                "block" => CursorShape::Block,
+                "bar" | "beam" | "vertical" => CursorShape::Bar,
+                "underline" => CursorShape::Underline,
+                _ => return Err(format!("expected block, bar or underline, got {v:?}")),
+            },
+            "cursor_blink" => self.cursor_blink = boolean(v)?,
+            "cursor_color" => self.cursor_color = if v.eq_ignore_ascii_case("default") { None } else { Some(color(v)?) },
+            "cursor_text" => self.cursor_text = if v.eq_ignore_ascii_case("default") { None } else { Some(color(v)?) },
             _ => {
                 let i = key.strip_prefix("color").and_then(|n| n.parse::<usize>().ok()).filter(|&i| i < 16);
                 match i {
@@ -141,6 +163,10 @@ impl Config {
         kv("selection_background", format!("#{:06x}", d.selection_bg));
         kv("selection_foreground", format!("#{:06x}", d.selection_fg));
         kv("bold_color", format!("#{:06x}", d.bold_color));
+        kv("cursor_style", "block".into());
+        kv("cursor_blink", d.cursor_blink.to_string());
+        kv("cursor_color", "default".into());
+        kv("cursor_text", "default".into());
         for (i, c) in d.ansi.iter().enumerate() { kv(&format!("color{i}"), format!("#{c:06x}")); }
         s
     }
@@ -211,6 +237,11 @@ mod tests {
         // Bad lines are reported, and the setting keeps its default.
         assert_eq!(w.len(), 3, "{w:?}");
         assert_eq!(Config::parse("font = system").0.font, None);
+        let (c, w) = Config::parse("cursor_style = Bar\ncursor_blink = yes\ncursor_color = #ff8800\ncursor_text = default");
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!((c.cursor_style, c.cursor_blink, c.cursor_color, c.cursor_text),
+            (CursorShape::Bar, true, Some(0xff8800), None));
+        assert_eq!(Config::parse("cursor_style = star").1.len(), 1);
     }
 
     #[test]

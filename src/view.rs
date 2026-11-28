@@ -20,6 +20,8 @@ use crate::term::{Cell, Hit, MouseMode, Term, INVERSE, UNDERLINE};
 const READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
 /// How long after the last keypress/click a program may set the clipboard (OSC 52).
 const OSC52_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+/// Half-period of a blinking cursor.
+const BLINK_MS: i64 = 530;
 const MIN_FRAME: std::time::Duration = std::time::Duration::from_millis(8);
 /// Drag auto-scroll tick (only runs while the mouse is held outside the text area).
 const AUTOSCROLL_TICK_MS: i64 = 50;
@@ -39,7 +41,7 @@ struct Search {
 struct Selection {
     anchor: Pos,
     head: Pos,
-    mode: u8, // 1 = cells, 2 = words, 3 = lines
+    mode: u8, // 1 = cells, 2 = words, 3 = lines, 4 = rectangle
 }
 
 /// One terminal window (or tab): its grid, shell, renderer and view state.
@@ -69,12 +71,17 @@ struct Win {
     search: Option<Search>,
     sel: Option<Selection>,
     anchor: Option<Pos>,
+    /// The drag in progress started with Cmd+Option: select a rectangle.
+    rect_drag: bool,
     scroll_acc: f64,
     mouse_btn: Option<u8>,
     last_draw: std::time::Instant,
     /// When the user last sent input to the shell. OSC 52 writes are honored only shortly after.
     last_input: Option<std::time::Instant>,
     draw_pending: bool,
+    /// Blink phase of the cursor, and whether a blink timer is already scheduled.
+    blink_on: bool,
+    blink_pending: bool,
     /// Lines per tick while dragging past the top (+) or bottom (-) edge; 0 = off.
     autoscroll: i64,
     autoscroll_pending: bool,
@@ -186,6 +193,15 @@ extern "C" fn on_autoscroll_tick(ctx: *mut c_void) {
     with_win(ctx as u64, |st| { st.autoscroll_pending = false; st.autoscroll_tick(); });
 }
 
+extern "C" fn on_blink_tick(ctx: *mut c_void) {
+    with_win(ctx as u64, |st| {
+        st.blink_pending = false;
+        let active = st.cursor_look().1 && st.window.isKeyWindow();
+        st.blink_on = if active { !st.blink_on } else { true };
+        st.redraw(); // reschedules the next tick while still active
+    });
+}
+
 extern "C" fn on_deferred_draw(ctx: *mut c_void) {
     with_win(ctx as u64, |st| { st.draw_pending = false; st.redraw(); });
 }
@@ -231,10 +247,26 @@ impl Win {
         unsafe { dispatch_after_f(dispatch_time(0, wait), &_dispatch_main_q, self.id as *mut c_void, on_deferred_draw); }
     }
 
+    /// Cursor shape and whether it blinks: the program's DECSCUSR request, else the config.
+    fn cursor_look(&self) -> (crate::config::CursorShape, bool) {
+        let cfg = crate::config::get();
+        self.term.cursor_override.unwrap_or((cfg.cursor_style, cfg.cursor_blink))
+    }
+
+    /// Blinking is the only thing that uses a timer: it runs only while this window is focused,
+    /// visible and set to blink, and stops by itself otherwise.
+    fn ensure_blink(&mut self) {
+        if self.blink_pending || !self.cursor_look().1 || !self.window.isKeyWindow()
+            || !self.window.occlusionState().contains(NSWindowOcclusionState::Visible) { return; }
+        self.blink_pending = true;
+        unsafe { dispatch_after_f(dispatch_time(0, BLINK_MS * 1_000_000), &_dispatch_main_q, self.id as *mut c_void, on_blink_tick); }
+    }
+
     fn redraw(&mut self) { self.redraw_inner(false); }
 
     fn redraw_inner(&mut self, force: bool) {
         self.last_draw = std::time::Instant::now();
+        self.ensure_blink();
         if self.term.title_dirty {
             self.term.title_dirty = false;
             if let Some(t) = &self.term.title {
@@ -271,8 +303,10 @@ impl Win {
         let vp = ViewParams {
             offset: self.offset,
             sel: self.sel.as_ref().map(|s| sel_range(&self.term, s)),
+            sel_rect: self.sel.is_some_and(|s| s.mode == 4),
             preedit: &self.preedit,
             hits, cur_hit, bar: &bar, font_pt: self.font_pt,
+            cursor_shape: self.cursor_look().0, cursor_on: !self.cursor_look().1 || self.blink_on,
         };
         self.frames += 1;
         let (rend, term, px, scale) = (&mut self.rend, &mut self.term, self.px, self.scale);
@@ -455,6 +489,7 @@ impl Win {
     /// Send user input to the shell: snaps the view to the live screen and drops the selection.
     fn send_input(&mut self, bytes: &[u8]) {
         self.last_input = Some(std::time::Instant::now());
+        self.blink_on = true; // solid while typing
         let _ = self.pty.write_all(bytes);
         if self.offset != 0 || self.sel.is_some() {
             self.offset = 0;
@@ -488,7 +523,8 @@ impl Win {
 
     // ---- mouse ----
     fn reporting(&self, mods: NSEventModifierFlags) -> bool {
-        self.term.mouse != MouseMode::Off && !mods.contains(NSEventModifierFlags::Shift)
+        let cmd_opt = mods.contains(NSEventModifierFlags::Command) && mods.contains(NSEventModifierFlags::Option);
+        self.term.mouse != MouseMode::Off && !mods.contains(NSEventModifierFlags::Shift) && !cmd_opt
     }
 
     fn report(&mut self, btn: u8, release: bool, motion: bool, mods: NSEventModifierFlags, row: usize, col: usize) {
@@ -516,6 +552,7 @@ impl Win {
         if btn != 0 { return; }
         let pos = (self.row_id(row), col);
         self.anchor = Some(pos);
+        self.rect_drag = clicks == 1 && mods.contains(NSEventModifierFlags::Command) && mods.contains(NSEventModifierFlags::Option);
         self.sel = match clicks {
             1 => None,
             2 => Some(Selection { anchor: pos, head: pos, mode: 2 }),
@@ -545,8 +582,8 @@ impl Win {
     fn update_head(&mut self, id: u64, col: usize) {
         let Some(anchor) = self.anchor else { return };
         let head = (id, col);
-        let mode = self.sel.map_or(1, |s| s.mode);
-        let new = if mode == 1 && head == anchor { None } else { Some(Selection { anchor, head, mode }) };
+        let mode = if self.rect_drag { 4 } else { self.sel.map_or(1, |s| s.mode) };
+        let new = if (mode == 1 || mode == 4) && head == anchor { None } else { Some(Selection { anchor, head, mode }) };
         if new.map(|s| (s.head, s.mode)) != self.sel.map(|s| (s.head, s.mode)) {
             self.sel = new;
             self.dirty_redraw();
@@ -604,8 +641,9 @@ impl Win {
 
     // ---- clipboard / selection ----
     fn selected_text(&self) -> Option<String> {
-        let (s, e) = self.sel_range(self.sel.as_ref()?);
-        Some(self.term.text_range(s, e))
+        let sel = self.sel.as_ref()?;
+        let (s, e) = self.sel_range(sel);
+        Some(if sel.mode == 4 { self.term.text_rect((s.0, e.0), (s.1, e.1)) } else { self.term.text_range(s, e) })
     }
 
     fn paste(&mut self, text: &str) {
@@ -658,6 +696,12 @@ fn sel_range(term: &Term, s: &Selection) -> (Pos, Pos) {
             let (a0, a1) = w(s.anchor);
             let (h0, h1) = w(s.head);
             (a0.min(h0), a1.max(h1))
+        }
+        4 => {
+            // Rows by id, columns by position (the two corners are not ordered together).
+            let (r0, r1) = (s.anchor.0.min(s.head.0), s.anchor.0.max(s.head.0));
+            let (c0, c1) = (s.anchor.1.min(s.head.1), s.anchor.1.max(s.head.1));
+            ((r0, c0), (r1, c1))
         }
         _ => {
             let (lo, hi) = ord(s.anchor, s.head);
@@ -1004,6 +1048,16 @@ define_class!(
             unsafe { dispatch_async_f(&_dispatch_main_q, self.ivars().get() as *mut c_void, on_remove_win); }
         }
 
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_became_key(&self, _n: &NSNotification) {
+            with_win(self.ivars().get(), |w| { w.blink_on = true; w.redraw(); });
+        }
+
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_resigned_key(&self, _n: &NSNotification) {
+            with_win(self.ivars().get(), |w| { w.blink_on = true; w.redraw(); });
+        }
+
         #[unsafe(method(windowDidChangeOcclusionState:))]
         fn window_occlusion_changed(&self, _n: &NSNotification) {
             with_win(self.ivars().get(), |w| w.redraw());
@@ -1091,6 +1145,7 @@ fn build_menu(mtm: MainThreadMarker, app: &NSApplication, delegate: &AppDelegate
         i
     };
     add("mTerm", &[
+        menu_item(mtm, "About mTerm", sel!(orderFrontStandardAboutPanel:), ""),
         targeted("Open Config File\u{2026}", sel!(openConfig:), ","),
         menu_item(mtm, "Quit mTerm", sel!(terminate:), "q"),
     ]);
@@ -1207,8 +1262,8 @@ fn open_window(mtm: MainThreadMarker, mode: Open) {
         id, term: Term::new(cols, rows, crate::config::get().scrollback), parser: vte::Parser::new(), pty, rend,
         window: window.clone(), _delegate: delegate, src,
         px: (w * scale, h * scale), scale, cell: (cw, ch), pad,
-        offset: 0, font_pt: crate::config::get().font_size, drawn: (0, 0), search: None, sel: None, anchor: None, scroll_acc: 0.0, mouse_btn: None,
-        last_draw: std::time::Instant::now(), last_input: None, draw_pending: false,
+        offset: 0, font_pt: crate::config::get().font_size, drawn: (0, 0), search: None, sel: None, anchor: None, rect_drag: false, scroll_acc: 0.0, mouse_btn: None,
+        last_draw: std::time::Instant::now(), last_input: None, draw_pending: false, blink_on: true, blink_pending: false,
         autoscroll: 0, autoscroll_pending: false, drag_col: 0,
         marked: String::new(), preedit: Vec::new(), frames: 0, shrunk: false,
     }));

@@ -7,6 +7,8 @@ NAME=mterm          # cargo binary name
 DISPLAY=mTerm     # app name shown to the user
 APP="$DISPLAY.app"
 VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+# Build number = commit count, so every commit gets a distinct, increasing number (shown in About).
+export MTERM_BUILD=$(git rev-list --count HEAD 2>/dev/null || echo 0)
 
 if [[ " $* " == *" --universal "* ]]; then
     rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null
@@ -41,7 +43,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <key>CFBundleDisplayName</key><string>$DISPLAY</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
-    <key>CFBundleVersion</key><string>$VERSION</string>
+    <key>CFBundleVersion</key><string>$MTERM_BUILD</string>
     <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>

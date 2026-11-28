@@ -22,8 +22,8 @@ const SHADER: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 struct Inst { uint pos; uint slot; uint fg; uint bg; uint sg; };
-struct U { float2 cell; float2 vp; float2 pad; float gamma; };
-struct VOut { float4 p [[position]]; float4 fg [[flat]]; float4 bg [[flat]]; float2 local; float2 slot [[flat]]; float has [[flat]]; };
+struct U { float2 cell; float2 vp; float2 pad; float gamma; float cthick; float4 cursor; };
+struct VOut { float4 p [[position]]; float4 fg [[flat]]; float4 bg [[flat]]; float2 local; float2 slot [[flat]]; float has [[flat]]; float shape [[flat]]; };
 float4 unpack(uint c) { return float4((c >> 16) & 255, (c >> 8) & 255, c & 255, 255) / 255.0; }
 vertex VOut vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Inst* I [[buffer(0)]], constant U& u [[buffer(1)]]) {
   Inst i = I[iid];
@@ -37,13 +37,18 @@ vertex VOut vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Inst* 
   o.local = corner * cellpx;
   o.slot = float2(i.slot & 0xffff, i.slot >> 16);
   o.has = (i.sg >> 8) & 1;
+  o.shape = (i.sg >> 9) & 3;
   return o;
 }
 fragment float4 fs(VOut v [[stage_in]], constant U& u [[buffer(1)]], texture2d<float, access::read> atlas [[texture(0)]]) {
   float a = v.has > 0.5 ? atlas.read(uint2(v.slot + floor(v.local))).r : 0.0;
   // Coverage curve: thicken light-on-dark text (u.gamma < 1), like macOS font smoothing.
   if (dot(v.fg.rgb, float3(0.3, 0.59, 0.11)) > dot(v.bg.rgb, float3(0.3, 0.59, 0.11))) a = pow(a, u.gamma);
-  return float4(mix(v.bg.rgb, v.fg.rgb, a), 1.0);
+  float3 rgb = mix(v.bg.rgb, v.fg.rgb, a);
+  // Bar (1) and underline (2) cursors are painted over the cell edge.
+  if (v.shape == 1.0 && v.local.x < u.cthick) rgb = u.cursor.rgb;
+  if (v.shape == 2.0 && v.local.y >= u.cell.y - u.cthick) rgb = u.cursor.rgb;
+  return float4(rgb, 1.0);
 }
 "#;
 
@@ -52,7 +57,7 @@ fragment float4 fs(VOut v [[stage_in]], constant U& u [[buffer(1)]], texture2d<f
 struct Inst { pos: u32, slot: u32, fg: u32, bg: u32, sg: u32 }
 
 #[repr(C)]
-struct Uniforms { cell: [f32; 2], vp: [f32; 2], pad: [f32; 2], gamma: f32, _p: f32 }
+struct Uniforms { cell: [f32; 2], vp: [f32; 2], pad: [f32; 2], gamma: f32, cthick: f32, cursor: [f32; 4] }
 
 /// Per-frame view state owned by the UI layer.
 pub struct ViewParams<'a> {
@@ -60,6 +65,8 @@ pub struct ViewParams<'a> {
     pub offset: usize,
     /// Normalized selection, inclusive: ((row id, col), (row id, col)).
     pub sel: Option<((u64, usize), (u64, usize))>,
+    /// The selection is a rectangle: rows between the ids, columns between the two columns.
+    pub sel_rect: bool,
     /// IME composition cells drawn at the cursor.
     pub preedit: &'a [Cell],
     /// Search hits (sorted by row id, then column) and the index of the current one.
@@ -69,6 +76,9 @@ pub struct ViewParams<'a> {
     pub bar: &'a [Cell],
     /// Font size of this window in points (zoom).
     pub font_pt: f64,
+    /// Cursor shape for this frame, and whether it is in the visible phase of its blink.
+    pub cursor_shape: crate::config::CursorShape,
+    pub cursor_on: bool,
 }
 
 const MATCH_BG: u32 = 0xe6c84a;
@@ -267,12 +277,18 @@ impl Gpu {
             };
             let mut bg = self.resolve(cell.bg, self.default_bg);
             if cell.attrs & INVERSE != 0 { std::mem::swap(&mut fg, &mut bg); }
-            if cursor == Some(c) { std::mem::swap(&mut fg, &mut bg); }
+            let is_cursor = cursor == Some(c);
+            if is_cursor && vp.cursor_shape == crate::config::CursorShape::Block {
+                match cfg.cursor_color {
+                    None => std::mem::swap(&mut fg, &mut bg),
+                    Some(cc) => { fg = cfg.cursor_text.unwrap_or(bg); bg = cc; }
+                }
+            }
             if let Some(k) = row_hits.iter().position(|h| !in_bar && c >= h.1 && c <= h.2) {
                 bg = if vp.cur_hit == Some(lo + k) { MATCH_CUR_BG } else { MATCH_BG };
                 fg = MATCH_FG;
             }
-            if vp.sel.is_some_and(|(s, e)| (id, c) >= s && (id, c) <= e) { bg = cfg.selection_bg; fg = cfg.selection_fg; }
+            if vp.sel.is_some_and(|(s, e)| if vp.sel_rect { id >= s.0 && id <= e.0 && c >= s.1 && c <= e.1 } else { (id, c) >= s && (id, c) <= e }) { bg = cfg.selection_bg; fg = cfg.selection_fg; }
             if cell.attrs & DIM != 0 {
                 fg = (((fg >> 16 & 255) * 6 / 10) << 16) | (((fg >> 8 & 255) * 6 / 10) << 8) | ((fg & 255) * 6 / 10);
             }
@@ -290,8 +306,11 @@ impl Gpu {
                     slot = s; has = 1;
                 }
             }
+            let shape = if !is_cursor { 0 } else {
+                match vp.cursor_shape { crate::config::CursorShape::Block => 0, crate::config::CursorShape::Bar => 1, crate::config::CursorShape::Underline => 2 }
+            };
             r.shadow[row * term.cols + c] = Inst {
-                pos: c as u32 | (row as u32) << 16, slot, fg, bg, sg: span as u32 | has << 8,
+                pos: c as u32 | (row as u32) << 16, slot, fg, bg, sg: span as u32 | has << 8 | shape << 9,
             };
         }
         reset
@@ -312,7 +331,7 @@ impl Gpu {
             term.mark_all_dirty();
         }
         let cur = (term.cur_row, term.cur_col);
-        let show_cursor = term.cursor_visible && vp.offset == 0 && vp.preedit.is_empty() && vp.bar.is_empty();
+        let show_cursor = term.cursor_visible && vp.cursor_on && vp.offset == 0 && vp.preedit.is_empty() && vp.bar.is_empty();
         if r.last_cursor != cur && r.last_cursor.0 < term.rows { term.grid[r.last_cursor.0].dirty = true; }
         if cur.0 < term.rows { term.grid[cur.0].dirty = true; }
         r.last_cursor = cur;
@@ -359,7 +378,10 @@ impl Gpu {
             cell: [set.font.cell_w as f32, set.font.cell_h as f32],
             vp: [vp_px.0 as f32, vp_px.1 as f32],
             pad: [pad.0 as f32, pad.1 as f32],
-            gamma: if scale < 1.5 { 0.45 } else { 0.85 }, _p: 0.0,
+            gamma: if scale < 1.5 { 0.45 } else { 0.85 },
+            cthick: ((set.font.cell_h as f64 / 14.0).round()).max(1.0) as f32,
+            cursor: { let c = crate::config::get().cursor_color.unwrap_or(self.default_fg);
+                [(c >> 16 & 255) as f32 / 255.0, (c >> 8 & 255) as f32 / 255.0, (c & 255) as f32 / 255.0, 1.0] },
         };
         unsafe {
             enc.setVertexBuffer_offset_atIndex(Some(&buf), 0, 0);

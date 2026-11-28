@@ -108,6 +108,8 @@ pub struct Term {
     pub title_dirty: bool,
     /// Text from an OSC 52 clipboard write, waiting for the view to put it on the clipboard.
     pub clipboard: Option<String>,
+    /// Cursor shape and blink requested by the program (DECSCUSR); None = use the config.
+    pub cursor_override: Option<(crate::config::CursorShape, bool)>,
     /// Bytes to write back to the child (DSR, DA replies).
     pub reply: Vec<u8>,
     /// OSC 133 shell integration: the shell is sitting at a prompt (after mark A, before C).
@@ -141,7 +143,7 @@ impl Term {
             on_alt: false, cursor_visible: true, app_cursor: false,
             bracketed_paste: false, mouse: MouseMode::Off, mouse_sgr: false,
             autowrap: true, origin: false,
-            title: None, title_dirty: false, clipboard: None,
+            title: None, title_dirty: false, clipboard: None, cursor_override: None,
             reply: Vec::new(), at_prompt: false, prompt_start: 0, prompts: Vec::new(), integrated: false,
             pool: Vec::new(), pool_map: HashMap::new(),
             last_printed: None,
@@ -301,6 +303,23 @@ impl Term {
             if id != e.0 && !joined { out.push('\n'); }
         }
         out
+    }
+
+    /// Text of a rectangle: rows `ids.0..=ids.1`, columns `cols.0..=cols.1` on every row.
+    pub fn text_rect(&self, ids: (u64, u64), cols: (usize, usize)) -> String {
+        let mut lines = Vec::new();
+        for id in ids.0..=ids.1 {
+            let mut line = String::new();
+            if let Some(row) = self.row_by_id(id) {
+                for cell in row.iter().take(cols.1 + 1).skip(cols.0) {
+                    if cell.attrs & (WIDE_CONT | WRAP_PAD) != 0 { continue; }
+                    line.push(cell.ch);
+                    line.extend(self.cluster(cell.ext));
+                }
+            }
+            lines.push(line.trim_end().to_string());
+        }
+        lines.join("\n")
     }
 
     /// Inclusive column bounds of the "word" under `col` (run of non-space, non-bracket cells).
@@ -775,6 +794,17 @@ impl Perform for Term {
 
     fn csi_dispatch(&mut self, params: &Params, inter: &[u8], _ignore: bool, action: char) {
         let private = inter.first() == Some(&b'?');
+        if inter == b" " && action == 'q' {
+            // DECSCUSR: 0 default, 1/2 block, 3/4 underline, 5/6 bar; odd = blinking.
+            use crate::config::CursorShape::*;
+            let ps = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(0);
+            self.cursor_override = match ps {
+                0 => None,
+                1..=6 => Some((match ps { 1 | 2 => Block, 3 | 4 => Underline, _ => Bar }, ps % 2 == 1)),
+                _ => self.cursor_override,
+            };
+            return;
+        }
         if !inter.is_empty() && !private {
             return; // e.g. CSI SP q (cursor style) — ignored in v1
         }
@@ -986,6 +1016,32 @@ mod tests {
         let big = "QUJD".repeat(5000);
         feed(&mut t, &format!("\x1b]52;c;{big}\x07"));
         assert_eq!(t.clipboard.take().map(|s| s.len()), Some(15000));
+    }
+
+    #[test]
+    fn decscusr_sets_and_resets_cursor_style() {
+        use crate::config::CursorShape::*;
+        let mut t = Term::new(20, 4, 10);
+        feed(&mut t, "\x1b[5 q");
+        assert_eq!(t.cursor_override, Some((Bar, true)));
+        feed(&mut t, "\x1b[4 q");
+        assert_eq!(t.cursor_override, Some((Underline, false)));
+        feed(&mut t, "\x1b[2 q");
+        assert_eq!(t.cursor_override, Some((Block, false)));
+        feed(&mut t, "\x1b[0 q");
+        assert_eq!(t.cursor_override, None);
+        feed(&mut t, "\x1b[ q");
+        assert_eq!(t.cursor_override, None);
+    }
+
+    #[test]
+    fn text_rect_copies_a_column_block() {
+        let mut t = Term::new(20, 4, 10);
+        feed(&mut t, "ab 12 cd\r\nef 345 gh\r\nij 6\r\n");
+        assert_eq!(t.text_rect((0, 2), (3, 4)), "12\n34\n6");
+        // Wide chars are copied whole; a cut half is skipped.
+        feed(&mut t, "\x1b[2J\x1b[H\u{4e2d}\u{6587}x");
+        assert_eq!(t.text_rect((0, 0), (0, 3)), "\u{4e2d}\u{6587}");
     }
 
     #[test]
