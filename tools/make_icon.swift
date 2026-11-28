@@ -31,15 +31,15 @@ func render(_ px: Int) -> Data {
         g.fillEllipse(in: CGRect(x: (188 + CGFloat(i) * 78) * k, y: 800 * k, width: d, height: d))
     }
     // Prompt chevron
-    g.setStrokeColor(col(0x58e790)); g.setLineWidth(78 * k); g.setLineCap(.round); g.setLineJoin(.round)
-    g.move(to: CGPoint(x: 250 * k, y: 640 * k))
-    g.addLine(to: CGPoint(x: 440 * k, y: 500 * k))
-    g.addLine(to: CGPoint(x: 250 * k, y: 360 * k))
+    g.setStrokeColor(col(0x58e790)); g.setLineWidth(60 * k); g.setLineCap(.round); g.setLineJoin(.round)
+    g.move(to: CGPoint(x: 270 * k, y: 610 * k))
+    g.addLine(to: CGPoint(x: 400 * k, y: 520 * k))
+    g.addLine(to: CGPoint(x: 270 * k, y: 430 * k))
     g.strokePath()
     // Cursor block
     g.setFillColor(col(0xdcdcdc))
-    g.addPath(CGPath(roundedRect: CGRect(x: 520 * k, y: 340 * k, width: 230 * k, height: 70 * k),
-        cornerWidth: 18 * k, cornerHeight: 18 * k, transform: nil))
+    g.addPath(CGPath(roundedRect: CGRect(x: 470 * k, y: 408 * k, width: 190 * k, height: 56 * k),
+        cornerWidth: 14 * k, cornerHeight: 14 * k, transform: nil))
     g.fillPath()
     g.restoreGState()
     return rep.representation(using: .png, properties: [:])!
