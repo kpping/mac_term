@@ -26,6 +26,9 @@ impl Pty {
         c_ptrs.push(std::ptr::null());
         let c_env: Vec<(CString, CString)> = env.iter()
             .map(|(k, v)| (CString::new(k.as_str()).unwrap(), CString::new(v.as_str()).unwrap())).collect();
+        // No cwd to inherit (first window, e.g. launched from Finder where cwd is "/"): use $HOME.
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let cwd = cwd.map(|p| p.to_path_buf()).or(home);
         let c_cwd = cwd.and_then(|p| CString::new(p.as_os_str().as_encoded_bytes()).ok());
         let ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
         let mut fd: RawFd = -1;

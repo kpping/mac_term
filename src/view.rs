@@ -209,7 +209,11 @@ impl Win {
         self.last_draw = std::time::Instant::now();
         if self.term.title_dirty {
             self.term.title_dirty = false;
-            if let Some(t) = &self.term.title { self.window.setTitle(&NSString::from_str(t)); }
+            if let Some(t) = &self.term.title {
+                self.window.setTitle(&NSString::from_str(t));
+                // Tabs truncate from the end, so keep them short and informative.
+                self.window.tab().setTitle(Some(&NSString::from_str(&short_tab_title(t))));
+            }
         }
         // A hidden tab or minimized window isn't drawn: nothing would show it, and the rows stay
         // dirty so the next visible frame catches up. (Output keeps being parsed.)
@@ -761,6 +765,20 @@ define_class!(
     }
 );
 
+/// "user@host:~/a/b/c" -> "…/b/c": drop the user@host prefix and keep the last two path parts.
+fn short_tab_title(t: &str) -> String {
+    let t = match t.split_once(':') {
+        Some((pre, rest)) if pre.contains('@') && !pre.contains(' ') => rest,
+        _ => t,
+    };
+    let parts: Vec<&str> = t.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() > 2 && (t.starts_with('/') || t.starts_with('~')) {
+        format!("…/{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else {
+        t.to_string()
+    }
+}
+
 fn menu_item(mtm: MainThreadMarker, title: &str, action: Sel, key: &str) -> Retained<NSMenuItem> {
     unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -999,4 +1017,16 @@ pub fn run() {
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
     app.run();
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::short_tab_title;
+    #[test]
+    fn shortens() {
+        assert_eq!(short_tab_title("kpping@Krittanans-MBP:~/programming/mac_terminal"), "…/programming/mac_terminal");
+        assert_eq!(short_tab_title("kpping@host:~"), "~");
+        assert_eq!(short_tab_title("kpping@host:~/src"), "~/src");
+        assert_eq!(short_tab_title("vim file.rs"), "vim file.rs");
+    }
 }
