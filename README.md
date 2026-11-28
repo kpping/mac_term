@@ -35,6 +35,12 @@ rasterizes text with CoreText, and sleeps when nothing is happening.
   into attachments).
 - Rectangular (column) selection: hold Cmd+Option while dragging. This also bypasses a program's
   mouse mode, like Shift.
+- Close and quit confirmation, so an accidental Cmd+W, Cmd+Q or red-button click doesn't kill a
+  running session. Cancel is the default button. A shell that exits closes its window without asking.
+- Each tab shows its shortcut (`⌘1` ... `⌘9`) at the right, like iTerm2, so Cmd+N is easy to find.
+- Claude Code status on the tab: an orange dot while it works, and a green dot when it finished in a
+  tab you weren't looking at (cleared when you switch to it). It reads the state glyph Claude Code
+  puts at the start of the terminal title, and strips that glyph from the tab and window title.
 - Bright-bold (bold ANSI colors 0-7 use the bright variants), iTerm-style.
 - Shortened tab titles (`user@host:` removed, last two path parts kept).
 
@@ -86,6 +92,8 @@ reported on stderr and ignored.
 | `foreground`, `background` | `#dcdcdc`, `#15191f` | Default text and background colors |
 | `selection_background`, `selection_foreground` | `#b3d7ff`, `#000000` | Selection colors |
 | `bold_color` | `#ffffff` | Bold text that uses the default foreground |
+| `confirm_close` | `running` | Ask before closing a window or tab (Cmd+W, red button): `always`, `running` (only if a program other than the idle shell is running there) or `never` |
+| `confirm_quit` | `always` | Ask before quitting (Cmd+Q): `always`, `running` (any window has a running program) or `never` |
 | `cursor_style` | `block` | `block`, `bar` or `underline`. Programs can override it (vim, emacs); `CSI 0 SP q` returns to this |
 | `cursor_blink` | `false` | Blink the cursor (only while the window is focused; no timer otherwise) |
 | `cursor_color` | `default` | Cursor color; `default` swaps the cell's colors (block) or uses the foreground (bar, underline) |

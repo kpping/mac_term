@@ -104,6 +104,17 @@ impl Pty {
 
     /// Hand the fd's lifetime to someone else (the dispatch source cancel handler closes it).
     /// The child is still signalled and reaped on drop.
+    /// Name of the program in the foreground of this terminal, if it isn't the shell itself
+    /// (a running command, ssh, an editor...). None when the shell is idle at its prompt.
+    pub fn foreground_job(&self) -> Option<String> {
+        let pg = unsafe { libc::tcgetpgrp(self.fd) };
+        if pg <= 0 || pg == self.pid { return None; }
+        let mut buf = [0u8; 256];
+        let n = unsafe { libc::proc_name(pg, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        let name = if n > 0 { String::from_utf8_lossy(&buf[..n as usize]).into_owned() } else { String::new() };
+        Some(if name.is_empty() { "a process".to_string() } else { name })
+    }
+
     pub fn release_fd(&mut self) -> RawFd { self.owns_fd = false; self.fd }
 
     pub fn resize(&self, cols: u16, rows: u16) {
@@ -126,6 +137,25 @@ impl Drop for Pty {
 mod tests {
     use super::*;
     use crate::term::{Term, WIDE_CONT};
+
+    /// An idle shell has no foreground job; a running command is reported by name.
+    #[test]
+    fn foreground_job_names_the_running_command() {
+        let pty = Pty::spawn_with("/bin/sh", &["sh".to_string()], &[], None, 40, 5).unwrap();
+        let wait = |want: bool| {
+            for _ in 0..100 {
+                if pty.foreground_job().is_some() == want { return; }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            panic!("foreground_job never became {}", if want { "Some" } else { "None" });
+        };
+        wait(false);
+        pty.write_all(b"sleep 3\n").unwrap();
+        wait(true);
+        assert_eq!(pty.foreground_job().as_deref(), Some("sleep"));
+        pty.write_all(b"\x03").unwrap(); // Ctrl+C ends it; the shell is idle again
+        wait(false);
+    }
 
     /// Real shell on a real PTY: multilingual text must round-trip through the parser into the grid.
     #[test]

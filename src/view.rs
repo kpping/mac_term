@@ -82,6 +82,11 @@ struct Win {
     /// Blink phase of the cursor, and whether a blink timer is already scheduled.
     blink_on: bool,
     blink_pending: bool,
+    /// Claude Code state read from the window title, and whether it finished while unseen.
+    agent: AgentState,
+    agent_unseen: bool,
+    /// 1-based position of this tab in its tab group (the Cmd+N shortcut), up to 9.
+    tab_number: Option<usize>,
     /// Lines per tick while dragging past the top (+) or bottom (-) edge; 0 = off.
     autoscroll: i64,
     autoscroll_pending: bool,
@@ -98,11 +103,30 @@ struct Win {
 thread_local! {
     static WINS: RefCell<HashMap<u64, Win>> = RefCell::new(HashMap::new());
     static GPU: RefCell<Option<Gpu>> = const { RefCell::new(None) };
+    /// Windows that are already closing (so quitting after the last one doesn't ask again).
+    static CLOSING: RefCell<std::collections::HashSet<u64>> = RefCell::new(std::collections::HashSet::new());
     static NEXT_ID: StdCell<u64> = const { StdCell::new(1) };
 }
 
 fn with_win<R>(id: u64, f: impl FnOnce(&mut Win) -> R) -> Option<R> {
     WINS.with(|w| w.try_borrow_mut().ok().and_then(|mut m| m.get_mut(&id).map(f)))
+}
+
+/// Whether to ask, given the setting and the program running in the terminal (if any).
+fn should_confirm(mode: crate::config::Confirm, job: Option<&str>) -> bool {
+    use crate::config::Confirm::*;
+    match mode { Always => true, Running => job.is_some(), Never => false }
+}
+
+/// Modal Cancel / action prompt. Cancel is the default (Return), so a reflexive key press or
+/// a second Cmd+W never confirms by accident.
+fn ask(mtm: MainThreadMarker, message: &str, info: &str, action: &str) -> bool {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(message));
+    alert.setInformativeText(&NSString::from_str(info));
+    alert.addButtonWithTitle(ns_string!("Cancel"));
+    alert.addButtonWithTitle(&NSString::from_str(action));
+    alert.runModal() == NSAlertSecondButtonReturn
 }
 
 fn with_gpu<R>(f: impl FnOnce(&mut Gpu) -> R) -> Option<R> {
@@ -113,6 +137,25 @@ fn with_gpu<R>(f: impl FnOnce(&mut Gpu) -> R) -> Option<R> {
 fn win_id_of(window: &NSWindow) -> Option<u64> {
     let v = window.contentView()?;
     v.downcast_ref::<TermView>().map(|t| t.ivars().id.get())
+}
+
+/// Number the tabs of every window group 1..9 (the Cmd+N shortcut shown on each tab). Call after
+/// tabs open, close, or may have been reordered; never from inside `with_win`.
+fn refresh_tab_numbers(mtm: MainThreadMarker) {
+    let app = NSApplication::sharedApplication(mtm);
+    let closing = CLOSING.with(|c| c.borrow().clone());
+    let live = |w: &NSWindow| win_id_of(w).is_some_and(|i| !closing.contains(&i));
+    for w in app.windows().iter() {
+        let Some(id) = win_id_of(&w).filter(|_| live(&w)) else { continue };
+        let group: Vec<Retained<NSWindow>> = match w.tabGroup() {
+            Some(g) => g.windows().iter().filter(|x| live(x)).collect(),
+            None => vec![w.clone()],
+        };
+        let pos = group.iter().position(|x| std::ptr::eq(&**x, &*w));
+        // A lone window has no tab bar: no number.
+        let n = pos.filter(|&i| i < 9 && group.len() > 1).map(|i| i + 1);
+        with_win(id, |win| win.set_tab_number(n));
+    }
 }
 
 /// The terminal window actions should apply to: key, else main, else any.
@@ -208,8 +251,10 @@ extern "C" fn on_deferred_draw(ctx: *mut c_void) {
 
 /// Runs after windowWillClose returns, so the Win is never dropped inside its own delegate call.
 extern "C" fn on_remove_win(ctx: *mut c_void) {
+    CLOSING.with(|c| c.borrow_mut().remove(&(ctx as u64)));
     let w = WINS.with(|m| m.borrow_mut().remove(&(ctx as u64)));
     drop(w);
+    if let Some(mtm) = MainThreadMarker::new() { refresh_tab_numbers(mtm); }
 }
 
 fn is_ctl_only(s: &str) -> bool {
@@ -247,6 +292,58 @@ impl Win {
         unsafe { dispatch_after_f(dispatch_time(0, wait), &_dispatch_main_q, self.id as *mut c_void, on_deferred_draw); }
     }
 
+    /// Record Claude Code's state and show it as a colored dot on the tab: orange while it works,
+    /// green once it finished in a tab you weren't looking at (cleared when you switch to it).
+    fn set_agent(&mut self, state: AgentState) {
+        let before = (self.agent, self.agent_unseen);
+        if self.agent == AgentState::Working && state == AgentState::Idle && !self.window.isKeyWindow() {
+            self.agent_unseen = true;
+        }
+        if state == AgentState::Working || state == AgentState::None { self.agent_unseen = false; }
+        self.agent = state;
+        if before != (self.agent, self.agent_unseen) { self.update_agent_dot(); }
+    }
+
+    /// Rebuild the tab's accessory: a small status dot (Claude Code) and the Cmd+N shortcut hint.
+    fn update_agent_dot(&mut self) {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let (color, tip) = match (self.agent, self.agent_unseen) {
+            (AgentState::Working, _) => (Some(NSColor::systemOrangeColor()), "Claude: working"),
+            (_, true) => (Some(NSColor::systemGreenColor()), "Claude: finished"),
+            _ => (None, ""),
+        };
+        let tab = self.window.tab();
+        let mut views: Vec<Retained<NSView>> = Vec::new();
+        if let Some(c) = &color {
+            let dot = NSTextField::labelWithString(ns_string!("\u{25CF}"), mtm);
+            dot.setTextColor(Some(c));
+            dot.setFont(Some(&NSFont::systemFontOfSize(7.0)));
+            views.push(Retained::into_super(Retained::into_super(dot)));
+        }
+        if let Some(n) = self.tab_number {
+            let hint = NSTextField::labelWithString(&NSString::from_str(&format!("\u{2318}{n}")), mtm);
+            hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
+            hint.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+            views.push(Retained::into_super(Retained::into_super(hint)));
+        }
+        if views.is_empty() {
+            tab.setAccessoryView(None);
+        } else {
+            let stack = NSStackView::stackViewWithViews(&NSArray::from_retained_slice(&views), mtm);
+            stack.setSpacing(3.0);
+            tab.setAccessoryView(Some(&stack));
+        }
+        let tip = NSString::from_str(tip);
+        tab.setToolTip(if color.is_some() { Some(&tip) } else { None });
+    }
+
+    fn set_tab_number(&mut self, n: Option<usize>) {
+        if self.tab_number != n {
+            self.tab_number = n;
+            self.update_agent_dot();
+        }
+    }
+
     /// Cursor shape and whether it blinks: the program's DECSCUSR request, else the config.
     fn cursor_look(&self) -> (crate::config::CursorShape, bool) {
         let cfg = crate::config::get();
@@ -269,10 +366,15 @@ impl Win {
         self.ensure_blink();
         if self.term.title_dirty {
             self.term.title_dirty = false;
-            if let Some(t) = &self.term.title {
-                self.window.setTitle(&NSString::from_str(t));
+            if let Some(t) = self.term.title.clone() {
+                // Claude Code puts its state in the title as a leading glyph (a spinner while it
+                // works, a star when idle). Show that as a dot on the tab instead of letting the
+                // glyph flicker in the title text.
+                let (state, text) = split_agent_title(&t);
+                self.window.setTitle(&NSString::from_str(text));
                 // Tabs truncate from the end, so keep them short and informative.
-                self.window.tab().setTitle(Some(&NSString::from_str(&short_tab_title(t))));
+                self.window.tab().setTitle(Some(&NSString::from_str(&short_tab_title(text))));
+                self.set_agent(state);
             }
         }
         // A hidden tab or minimized window isn't drawn: nothing would show it, and the rows stay
@@ -1042,15 +1144,36 @@ define_class!(
     unsafe impl NSObjectProtocol for WinDelegate {}
 
     unsafe impl NSWindowDelegate for WinDelegate {
+        /// Cmd+W and the red button. (A shell that exits closes its window directly, no prompt.)
+        #[unsafe(method(windowShouldClose:))]
+        fn window_should_close(&self, sender: &NSWindow) -> objc2::runtime::Bool {
+            let mode = crate::config::get().confirm_close;
+            let job = with_win(self.ivars().get(), |w| w.pty.foreground_job()).flatten();
+            if !should_confirm(mode, job.as_deref()) { return true.into(); }
+            let tabs = sender.tabGroup().map_or(1, |g| g.windows().count());
+            let what = if tabs > 1 { "tab" } else { "window" };
+            let info = match &job {
+                Some(j) => format!("\u{201c}{j}\u{201d} is still running in this {what}. Closing it will end the program."),
+                None => format!("The shell in this {what} will be ended."),
+            };
+            ask(self.mtm(), &format!("Close this {what}?"), &info, "Close").into()
+        }
+
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _n: &NSNotification) {
+            CLOSING.with(|c| c.borrow_mut().insert(self.ivars().get()));
             // Drop the Win after this call returns (the delegate is part of it).
             unsafe { dispatch_async_f(&_dispatch_main_q, self.ivars().get() as *mut c_void, on_remove_win); }
         }
 
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_became_key(&self, _n: &NSNotification) {
-            with_win(self.ivars().get(), |w| { w.blink_on = true; w.redraw(); });
+            with_win(self.ivars().get(), |w| {
+                w.blink_on = true;
+                if w.agent_unseen { w.agent_unseen = false; w.update_agent_dot(); }
+                w.redraw();
+            });
+            if let Some(mtm) = MainThreadMarker::new() { refresh_tab_numbers(mtm); } // also catches reordering
         }
 
         #[unsafe(method(windowDidResignKey:))]
@@ -1076,6 +1199,35 @@ define_class!(
     unsafe impl NSApplicationDelegate for AppDelegate {
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn should_terminate_after_last_window(&self, _app: &NSApplication) -> bool { true }
+
+        /// Cmd+Q (and Quit in the Dock menu).
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
+            let closing = CLOSING.with(|c| c.borrow().clone());
+            let (windows, jobs): (usize, Vec<String>) = WINS.with(|m| {
+                let m = m.try_borrow();
+                let Ok(m) = m else { return (0, Vec::new()) };
+                let live: Vec<&Win> = m.values().filter(|w| !closing.contains(&w.id)).collect();
+                (live.len(), live.iter().filter_map(|w| w.pty.foreground_job()).collect())
+            });
+            let job = jobs.first().map(|s| s.as_str());
+            if windows == 0 || !should_confirm(crate::config::get().confirm_quit, job) {
+                return NSApplicationTerminateReply::TerminateNow;
+            }
+            let info = if jobs.is_empty() {
+                format!("{} will be closed and their shells ended.", if windows == 1 { "Its window".to_string() } else { format!("All {windows} windows") })
+            } else {
+                let mut names = jobs.clone();
+                names.sort();
+                names.dedup();
+                format!("Still running: {}. Quitting will end {}.", names.join(", "), if jobs.len() == 1 { "it" } else { "them" })
+            };
+            if ask(self.mtm(), "Quit mTerm?", &info, "Quit") {
+                NSApplicationTerminateReply::TerminateNow
+            } else {
+                NSApplicationTerminateReply::TerminateCancel
+            }
+        }
     }
 
     impl AppDelegate {
@@ -1104,6 +1256,22 @@ define_class!(
         }
     }
 );
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum AgentState { None, Idle, Working }
+
+/// Claude Code marks its state with a leading glyph in the terminal title: a star when idle and
+/// a spinner (circle quarters or braille dots) while it works. Returns the state and the title
+/// without the glyph.
+fn split_agent_title(t: &str) -> (AgentState, &str) {
+    let mut it = t.chars();
+    let state = match it.next() {
+        Some('\u{2733}') => AgentState::Idle,
+        Some('\u{25D0}'..='\u{25D3}' | '\u{2800}'..='\u{28FF}') => AgentState::Working,
+        _ => return (AgentState::None, t),
+    };
+    (state, it.as_str().trim_start())
+}
 
 /// "user@host:~/a/b/c" -> "…/b/c": drop the user@host prefix and keep the last two path parts.
 fn short_tab_title(t: &str) -> String {
@@ -1263,7 +1431,7 @@ fn open_window(mtm: MainThreadMarker, mode: Open) {
         window: window.clone(), _delegate: delegate, src,
         px: (w * scale, h * scale), scale, cell: (cw, ch), pad,
         offset: 0, font_pt: crate::config::get().font_size, drawn: (0, 0), search: None, sel: None, anchor: None, rect_drag: false, scroll_acc: 0.0, mouse_btn: None,
-        last_draw: std::time::Instant::now(), last_input: None, draw_pending: false, blink_on: true, blink_pending: false,
+        last_draw: std::time::Instant::now(), last_input: None, draw_pending: false, blink_on: true, blink_pending: false, agent: AgentState::None, agent_unseen: false, tab_number: None,
         autoscroll: 0, autoscroll_pending: false, drag_col: 0,
         marked: String::new(), preedit: Vec::new(), frames: 0, shrunk: false,
     }));
@@ -1283,6 +1451,7 @@ fn open_window(mtm: MainThreadMarker, mode: Open) {
     window.makeKeyAndOrderFront(None);
     window.makeFirstResponder(Some(&view));
     with_win(id, |st| { st.resize(w, h, scale); st.redraw_inner(true); });
+    refresh_tab_numbers(mtm);
 }
 
 // ---- developer test hook: MTERM_TEST_SCRIPT="w,t,t,p,c,p,q" ----
@@ -1309,6 +1478,9 @@ extern "C" fn run_script_step(_: *mut c_void) {
                 .map(|w| w.tabGroup().map(|g| g.windows().count()).unwrap_or(1)).collect();
             let selected: Vec<u64> = app.windows().iter().filter(|w| win_id_of(w).is_some())
                 .filter_map(|w| w.tabGroup().and_then(|g| g.selectedWindow()).and_then(|s| win_id_of(&s))).collect();
+            let mut nums: Vec<(u64, Option<usize>)> = WINS.with(|m| m.borrow().values().map(|w| (w.id, w.tab_number)).collect());
+            nums.sort();
+            eprintln!("TABNUMS {nums:?}");
             eprintln!("STATE selected_tab={selected:?} wins={n} tab_group_sizes={tabs:?} app_windows={} (id, frames*100+shrunk*10+visible)={frames:?}", app.windows().count());
         }
         // Real action routes (what the menu and the tab bar's "+" button use):
@@ -1405,5 +1577,16 @@ mod title_tests {
         assert_eq!(short_tab_title("kpping@host:~"), "~");
         assert_eq!(short_tab_title("kpping@host:~/src"), "~/src");
         assert_eq!(short_tab_title("vim file.rs"), "vim file.rs");
+    }
+
+    #[test]
+    fn splits_claude_state_from_title() {
+        use super::{split_agent_title, AgentState::*};
+        assert_eq!(split_agent_title("\u{2733} Claude Code"), (Idle, "Claude Code"));
+        assert_eq!(split_agent_title("\u{25D0} Claude Code"), (Working, "Claude Code"));
+        assert_eq!(split_agent_title("\u{25D1} Ok"), (Working, "Ok"));
+        assert_eq!(split_agent_title("\u{2802} Fix bug"), (Working, "Fix bug"));
+        assert_eq!(split_agent_title("~/src"), (None, "~/src"));
+        assert_eq!(split_agent_title(""), (None, ""));
     }
 }
