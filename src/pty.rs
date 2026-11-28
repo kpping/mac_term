@@ -45,6 +45,8 @@ impl Pty {
                 if let Some(d) = &c_cwd { libc::chdir(d.as_ptr()); }
                 // The app ignores SIGCHLD to auto-reap; ignored signals survive exec, so undo it.
                 libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+                // Rust ignores SIGPIPE at startup; restore it so `yes | head` ends silently.
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
                 libc::execv(c_prog.as_ptr(), c_ptrs.as_ptr());
                 libc::_exit(127)
             },
@@ -151,6 +153,28 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "timeout; screen was:\n{t}");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    /// Rust ignores SIGPIPE at startup and ignored signals survive exec. The child must get the
+    /// default back, or `yes | head` prints "Broken pipe" instead of `yes` dying silently.
+    #[test]
+    fn child_has_default_sigpipe() {
+        let argv = ["sh".to_string(), "-c".to_string(), "yes | head -n 1; echo DONE".to_string()];
+        let pty = Pty::spawn_with("/bin/sh", &argv, &[], None, 80, 10).unwrap();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !String::from_utf8_lossy(&out).contains("DONE") {
+            match pty.read(&mut buf) {
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(_) => break, // child exited and the PTY closed
+            }
+            assert!(std::time::Instant::now() < deadline, "timeout; output was: {:?}", String::from_utf8_lossy(&out));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("DONE"), "output was: {text:?}");
+        assert!(!text.contains("Broken pipe"), "SIGPIPE is ignored in the child; output was: {text:?}");
     }
 
     /// Real zsh + resizes: SIGWINCH makes zsh redraw its prompt; earlier output must survive.
