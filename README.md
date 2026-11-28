@@ -109,6 +109,11 @@ text weight (`gamma`) are still constants in `src/gpu.rs`.
 and energy while it runs, so mTerm and iTerm2 can be compared. Energy needs root:
 `sudo bash bench/profile.sh <label> <seconds> <pid>...`.
 
+`profile.sh` calls `sudo -n`, so run `sudo -v` first. From a tool or script without a terminal
+(for example an AI coding agent's shell), cached credentials don't carry over; temporarily add
+`Defaults timestamp_type=global` in `/etc/sudoers.d/ts`, run `sudo -v`, and remove the file
+afterwards.
+
 Results on one MacBook Pro (Apple M1 Pro, macOS 27.2.1), single run each, not identical window
 sizes. Tested versions: mTerm 0.2.0 (build 20, commit 90a01ac) and iTerm2 3.7.9. The workload is
 the four flood phases plus idle time. Energy, CPU, memory and wakeups come from a 40 s run with

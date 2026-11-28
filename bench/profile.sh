@@ -22,7 +22,11 @@ foot_mb() { # summed memory footprint of pids, MB
 
 echo "[$label] sampling ${secs}s, pids: ${pids[*]}"
 c0=$(cpu_secs); peak=0; peakcpu=0; prev=$c0; end=$((SECONDS + secs)); n=0
+pm="/tmp/powermetrics-$label.txt"
+have_sudo=0
 if sudo -n true 2>/dev/null; then
+  have_sudo=1
+  sudo rm -f "$pm"   # never report a stale file from an earlier run
   sudo powermetrics --samplers tasks,cpu_power --show-process-energy -i 1000 -n "$secs" > "/tmp/powermetrics-$label.txt" 2>&1 &
 fi
 while [ $SECONDS -lt $end ]; do
@@ -36,6 +40,6 @@ c1=$(cpu_secs)
 echo "[$label] CPU time used:        $(echo "$c1 - $c0" | bc) s over ${secs}s"
 echo "[$label] busiest second:       ${peakcpu} CPU-s/s (100% = 1.0)"
 echo "[$label] peak memory footprint: ${peak} MB"
-[ -f "/tmp/powermetrics-$label.txt" ] && echo "[$label] energy detail: /tmp/powermetrics-$label.txt (sudo was available)"
+if [ "$have_sudo" = 1 ]; then echo "[$label] energy detail: $pm"; else echo "[$label] no energy data: run 'sudo -v' first (sudo must not need a password)"; fi
 
 true
