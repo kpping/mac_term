@@ -1,0 +1,1136 @@
+//! Terminal state machine: grid, cursor, modes. Fed by `vte`.
+//! Design for low RAM/CPU: 16-byte cells, interned combining clusters,
+//! per-row dirty bits, bounded scrollback in a ring (VecDeque).
+use std::collections::{HashMap, VecDeque};
+use unicode_width::UnicodeWidthChar;
+use vte::{Params, Perform};
+
+pub const WIDE: u16 = 1 << 0; // first half of a double-width char
+pub const WIDE_CONT: u16 = 1 << 1; // second half (renderer skips)
+pub const BOLD: u16 = 1 << 2;
+pub const DIM: u16 = 1 << 3;
+pub const ITALIC: u16 = 1 << 4;
+pub const UNDERLINE: u16 = 1 << 5;
+pub const INVERSE: u16 = 1 << 6;
+pub const STRIKE: u16 = 1 << 7;
+/// Blank cell left at the end of a row when a wide char didn't fit and wrapped. Not content.
+pub const WRAP_PAD: u16 = 1 << 8;
+
+/// Color: top byte tag. 0 = default, 1 = palette index, 2 = RGB.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Color(pub u32);
+impl Color {
+    pub const DEFAULT: Color = Color(0);
+    pub fn idx(i: u8) -> Color { Color(1 << 24 | i as u32) }
+    pub fn rgb(r: u8, g: u8, b: u8) -> Color { Color(2 << 24 | (r as u32) << 16 | (g as u32) << 8 | b as u32) }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Cell {
+    pub ch: char,
+    /// Index+1 into the combining-cluster pool (0 = none). Used for Thai marks etc.
+    pub ext: u16,
+    pub attrs: u16,
+    pub fg: Color,
+    pub bg: Color,
+}
+impl Cell {
+    pub const BLANK: Cell = Cell { ch: ' ', ext: 0, attrs: 0, fg: Color::DEFAULT, bg: Color::DEFAULT };
+}
+
+#[derive(Clone)]
+pub struct Row {
+    pub cells: Vec<Cell>,
+    pub dirty: bool,
+    /// True when this row soft-wrapped into the next one (copy joins them without a newline).
+    pub wrapped: bool,
+}
+impl Row {
+    fn new(cols: usize, bg: Color) -> Row {
+        Row { cells: vec![Cell { bg, ..Cell::BLANK }; cols], dirty: true, wrapped: false }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Saved {
+    row: usize,
+    col: usize,
+    attrs: u16,
+    fg: Color,
+    bg: Color,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum MouseMode {
+    #[default]
+    Off,
+    Press,  // 1000
+    Drag,   // 1002
+    Motion, // 1003
+}
+
+pub struct Term {
+    pub cols: usize,
+    pub rows: usize,
+    pub grid: Vec<Row>,
+    alt_grid: Vec<Row>,
+    pub scrollback: VecDeque<Vec<Cell>>,
+    /// Parallel to `scrollback`: whether each stored line soft-wrapped into the next.
+    scrollback_wrapped: VecDeque<bool>,
+    pub scrollback_max: usize,
+    /// Total lines ever scrolled off the top. Gives every line a stable id:
+    /// live grid row r has id `scrolled_total + r`; selections survive new output.
+    pub scrolled_total: u64,
+    pub cur_row: usize,
+    pub cur_col: usize,
+    wrap_pending: bool,
+    attrs: u16,
+    fg: Color,
+    bg: Color,
+    saved: Saved,
+    alt_saved: Saved,
+    top: usize,
+    bot: usize, // inclusive scroll region
+    tabs: Vec<bool>,
+    // modes
+    pub on_alt: bool,
+    pub cursor_visible: bool,
+    pub app_cursor: bool,
+    pub bracketed_paste: bool,
+    pub mouse: MouseMode,
+    pub mouse_sgr: bool,
+    pub autowrap: bool,
+    pub origin: bool,
+    pub title: Option<String>,
+    pub title_dirty: bool,
+    /// Bytes to write back to the child (DSR, DA replies).
+    pub reply: Vec<u8>,
+    /// OSC 133 shell integration: the shell is sitting at a prompt (after mark A, before C).
+    pub at_prompt: bool,
+    /// Stable row id where the current prompt started (mark A).
+    prompt_start: u64,
+    /// True once any OSC 133 mark has been seen (the shell has integration).
+    pub integrated: bool,
+    // combining cluster interning
+    pool: Vec<Box<[char]>>,
+    pool_map: HashMap<Box<[char]>, u16>,
+    last_printed: Option<char>,
+}
+
+impl Term {
+    pub fn new(cols: usize, rows: usize, scrollback_max: usize) -> Term {
+        let mut t = Term {
+            cols, rows,
+            grid: (0..rows).map(|_| Row::new(cols, Color::DEFAULT)).collect(),
+            alt_grid: Vec::new(),
+            scrollback: VecDeque::new(), scrollback_wrapped: VecDeque::new(),
+            scrollback_max, scrolled_total: 0,
+            cur_row: 0, cur_col: 0, wrap_pending: false,
+            attrs: 0, fg: Color::DEFAULT, bg: Color::DEFAULT,
+            saved: Saved::default(), alt_saved: Saved::default(),
+            top: 0, bot: rows - 1,
+            tabs: vec![false; cols],
+            on_alt: false, cursor_visible: true, app_cursor: false,
+            bracketed_paste: false, mouse: MouseMode::Off, mouse_sgr: false,
+            autowrap: true, origin: false,
+            title: None, title_dirty: false,
+            reply: Vec::new(), at_prompt: false, prompt_start: 0, integrated: false,
+            pool: Vec::new(), pool_map: HashMap::new(),
+            last_printed: None,
+        };
+        t.reset_tabs();
+        t
+    }
+
+    fn reset_tabs(&mut self) {
+        for (i, t) in self.tabs.iter_mut().enumerate() { *t = i % 8 == 0; }
+    }
+
+    pub fn cluster(&self, ext: u16) -> &[char] {
+        if ext == 0 { &[] } else { &self.pool[ext as usize - 1] }
+    }
+
+    fn intern(&mut self, cluster: Vec<char>) -> u16 {
+        let key: Box<[char]> = cluster.into_boxed_slice();
+        if let Some(&i) = self.pool_map.get(&key) { return i; }
+        if self.pool.len() >= u16::MAX as usize - 1 { return 0; }
+        self.pool.push(key.clone());
+        let i = self.pool.len() as u16;
+        self.pool_map.insert(key, i);
+        i
+    }
+
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        if cols == self.cols && rows == self.rows { return; }
+        // Min 2 columns so a double-width char always fits on a row.
+        let (cols, rows) = (cols.max(2), rows.max(1));
+        if !self.on_alt {
+            // Main screen: reflow soft-wrapped lines to the new width, like iTerm2.
+            self.reflow(cols, rows);
+        } else {
+            // Alt screen apps redraw themselves on SIGWINCH; just crop/pad.
+            for g in [&mut self.grid, &mut self.alt_grid] {
+                g.truncate(rows);
+                for r in g.iter_mut() { r.cells.resize(cols, Cell::BLANK); r.dirty = true; }
+                while !g.is_empty() && g.len() < rows { g.push(Row::new(cols, Color::DEFAULT)); }
+            }
+            while self.grid.len() < rows { self.grid.push(Row::new(cols, Color::DEFAULT)); }
+        }
+        self.cols = cols;
+        self.rows = rows;
+        self.top = 0;
+        self.bot = rows - 1;
+        self.tabs.resize(cols, false);
+        self.reset_tabs();
+        self.cur_row = self.cur_row.min(rows - 1);
+        self.cur_col = self.cur_col.min(cols - 1);
+        self.wrap_pending = false;
+    }
+
+    fn push_scrollback(&mut self, mut cells: Vec<Cell>, wrapped: bool) {
+        self.scrolled_total += 1;
+        if self.scrollback_max == 0 { return; }
+        // Store only up to the last non-blank cell: typical lines are far shorter than the
+        // window, and readers treat missing cells as blank.
+        // Never trim a soft-wrapped row: its trailing space is real content, not padding.
+        if !wrapped {
+            cells.truncate(cells.iter().rposition(|c| *c != Cell::BLANK).map_or(0, |i| i + 1));
+        }
+        cells.shrink_to_fit();
+        if self.scrollback.len() >= self.scrollback_max {
+            self.scrollback.pop_front();
+            self.scrollback_wrapped.pop_front();
+        }
+        self.scrollback.push_back(cells);
+        self.scrollback_wrapped.push_back(wrapped);
+    }
+
+
+    /// Row by stable id (scrollback or live grid).
+    pub fn row_by_id(&self, id: u64) -> Option<&[Cell]> {
+        let sb = self.scrollback.len() as u64;
+        let base = self.scrolled_total - sb;
+        let l = id.checked_sub(base)?;
+        if l < sb { Some(&self.scrollback[l as usize]) }
+        else { self.grid.get((l - sb) as usize).map(|r| &r.cells[..]) }
+    }
+
+    /// Whether the row soft-wrapped into the following row.
+    pub fn row_wrapped(&self, id: u64) -> bool {
+        let sb = self.scrollback.len() as u64;
+        let Some(l) = id.checked_sub(self.scrolled_total - sb) else { return false };
+        if l < sb { self.scrollback_wrapped[l as usize] }
+        else { self.grid.get((l - sb) as usize).is_some_and(|r| r.wrapped) }
+    }
+
+    /// Text between two (row id, col) positions, both inclusive. Trailing blanks trimmed per line.
+    pub fn text_range(&self, s: (u64, usize), e: (u64, usize)) -> String {
+        let mut out = String::new();
+        for id in s.0..=e.0 {
+            let Some(row) = self.row_by_id(id) else { continue };
+            let mut line = String::new();
+            if !row.is_empty() {
+                let c0 = if id == s.0 { s.1 } else { 0 };
+                let c1 = if id == e.0 { e.1 } else { row.len() - 1 }.min(row.len() - 1);
+                for cell in row.iter().take(c1 + 1).skip(c0) {
+                    if cell.attrs & (WIDE_CONT | WRAP_PAD) != 0 { continue; }
+                    line.push(cell.ch);
+                    line.extend(self.cluster(cell.ext));
+                }
+            }
+            // A soft-wrapped row continues on the next one: keep its spaces, add no newline.
+            let joined = id != e.0 && self.row_wrapped(id);
+            out.push_str(if joined { &line } else { line.trim_end() });
+            if id != e.0 && !joined { out.push('\n'); }
+        }
+        out
+    }
+
+    /// Inclusive column bounds of the "word" under `col` (run of non-space, non-bracket cells).
+    pub fn word_bounds(&self, id: u64, col: usize) -> (usize, usize) {
+        let Some(row) = self.row_by_id(id) else { return (col, col) };
+        let is_word = |c: &Cell| !c.ch.is_whitespace() && !"\"'`()[]{}<>|,;".contains(c.ch);
+        let col = col.min(row.len().saturating_sub(1));
+        if row.is_empty() || !is_word(&row[col]) { return (col, col); }
+        let (mut a, mut b) = (col, col);
+        while a > 0 && is_word(&row[a - 1]) { a -= 1; }
+        while b + 1 < row.len() && is_word(&row[b + 1]) { b += 1; }
+        (a, b)
+    }
+
+    /// Build cells for IME pre-edit text (zero-width marks attach to the previous cell).
+    pub fn make_cells(&mut self, text: &str, attrs: u16) -> Vec<Cell> {
+        let mut out: Vec<Cell> = Vec::new();
+        for ch in text.chars() {
+            match ch.width() {
+                Some(0) | None => {
+                    // attach to the last non-continuation cell
+                    let Some(i) = out.iter().rposition(|c| c.attrs & WIDE_CONT == 0) else { continue };
+                    let mut cl = self.cluster(out[i].ext).to_vec();
+                    if cl.len() < 8 { cl.push(ch); out[i].ext = self.intern(cl); }
+                }
+                Some(w) => {
+                    out.push(Cell { ch, attrs: attrs | if w == 2 { WIDE } else { 0 }, ..Cell::BLANK });
+                    if w == 2 { out.push(Cell { ch: ' ', attrs: attrs | WIDE_CONT, ..Cell::BLANK }); }
+                }
+            }
+        }
+        out
+    }
+
+
+    /// Re-wrap scrollback + screen to `new_cols`, keep the cursor on the same character,
+    /// and refill the screen from the bottom (pulling history back in when the window grows).
+    fn reflow(&mut self, new_cols: usize, new_rows: usize) {
+        let sb = self.scrollback.len();
+        // Last screen row that matters: the cursor row or the last row with content.
+        let used = (0..self.grid.len()).rev()
+            .find(|&r| r == self.cur_row || self.grid[r].wrapped || self.grid[r].cells.iter().any(|c| *c != Cell::BLANK))
+            .unwrap_or(0)
+            .max(self.cur_row.min(self.grid.len() - 1));
+
+        // Rows that must NOT be reflowed ("fixed block"). A shell redraws its prompt on resize by
+        // moving up the number of rows the prompt occupied at the OLD width, so those rows must
+        // keep their layout or the shell will move up too far and erase output.
+        //  - With OSC 133 marks: the whole prompt, from its start row to the cursor's line.
+        //  - Without marks: the cursor's own logical line, but only when widening.
+        let cursor_i = sb + self.cur_row;
+        let wrapped_at = |i: usize| -> bool {
+            if i < sb { self.scrollback_wrapped[i] } else { self.grid.get(i - sb).is_some_and(|r| r.wrapped) }
+        };
+        let line_start = |mut i: usize| { while i > 0 && wrapped_at(i - 1) { i -= 1; } i };
+        let line_end = |mut i: usize| { while i + 1 < sb + self.grid.len() && wrapped_at(i) { i += 1; } i };
+        let base = self.scrolled_total - sb as u64;
+        let fixed: Option<(usize, usize)> = if self.at_prompt && self.prompt_start >= base
+            && ((self.prompt_start - base) as usize) <= cursor_i {
+            Some(((self.prompt_start - base) as usize, line_end(cursor_i)))
+        } else if new_cols > self.cols {
+            Some((line_start(cursor_i), line_end(cursor_i)))
+        } else { None };
+
+        // 1. Join soft-wrapped rows into logical lines. Track the cursor in logical coordinates.
+        let mut lines: Vec<Vec<Cell>> = Vec::new();
+        let (mut cursor_line, mut cursor_off) = (usize::MAX, 0usize);
+        let mut block: Vec<(Vec<Cell>, bool)> = Vec::new();
+        let mut block_at = usize::MAX; // index into `lines` where the fixed block goes
+        let mut open = false;
+        for i in 0..sb + used.max(fixed.map_or(0, |f| f.1.saturating_sub(sb))) + 1 {
+            let (cells, wrapped): (&[Cell], bool) = if i < sb {
+                (&self.scrollback[i], self.scrollback_wrapped[i])
+            } else {
+                let r = &self.grid[i - sb];
+                (&r.cells, r.wrapped)
+            };
+            if fixed.is_some_and(|(fa, fb)| i >= fa && i <= fb) {
+                if block_at == usize::MAX { block_at = lines.len(); }
+                block.push((cells.to_vec(), wrapped));
+                open = false;
+                continue;
+            }
+            if !open { lines.push(Vec::new()); }
+            let idx = lines.len() - 1;
+            let line = &mut lines[idx];
+            if i == cursor_i {
+                cursor_line = idx;
+                cursor_off = line.len() + self.cur_col;
+            }
+            if wrapped {
+                line.extend(cells.iter().filter(|c| c.attrs & WRAP_PAD == 0));
+            } else {
+                let n = cells.iter().rposition(|c| *c != Cell::BLANK).map_or(0, |k| k + 1);
+                line.extend(cells[..n].iter().filter(|c| c.attrs & WRAP_PAD == 0));
+            }
+            open = wrapped;
+        }
+        // Cursor row index inside the block, if it is there.
+        let block_cursor = fixed.filter(|&(fa, fb)| cursor_i >= fa && cursor_i <= fb).map(|(fa, _)| cursor_i - fa);
+
+        // The cursor may sit past the end of the stored text (e.g. after a prompt's trailing
+        // space, which is trimmed). Pad the line so the cursor still has a cell to land on.
+        if let Some(l) = lines.get_mut(cursor_line) {
+            if l.len() < cursor_off { l.resize(cursor_off, Cell::BLANK); }
+        }
+
+        // 2. Re-wrap every logical line at the new width; place the fixed block in order.
+        let mut out: Vec<(Vec<Cell>, bool)> = Vec::new();
+        let mut cursor_new = (0usize, 0usize);
+        let has_block = !block.is_empty();
+        let mut emitted = false;
+        let mut emit_block = |out: &mut Vec<(Vec<Cell>, bool)>, cursor_new: &mut (usize, usize)| {
+            for (j, (cells, wrapped)) in std::mem::take(&mut block).into_iter().enumerate() {
+                let mut cells = cells;
+                if block_cursor == Some(j) { *cursor_new = (out.len(), self.cur_col.min(new_cols - 1)); }
+                if cells.len() > new_cols {
+                    cells.truncate(new_cols); // shell will repaint; never split a wide char
+                    if cells.last().is_some_and(|c| c.attrs & WIDE != 0) { *cells.last_mut().unwrap() = Cell::BLANK; }
+                } else if wrapped {
+                    // Padding of a wrapped row is layout, not content: copy must skip it.
+                    cells.resize(new_cols, Cell { attrs: WRAP_PAD, ..Cell::BLANK });
+                }
+                out.push((cells, wrapped));
+            }
+        };
+        for (li, line) in lines.iter().enumerate() {
+            if li == block_at && !emitted { emit_block(&mut out, &mut cursor_new); emitted = true; }
+            let mut row: Vec<Cell> = Vec::with_capacity(new_cols);
+            let mut i = 0;
+            loop {
+                let at_cursor = li == cursor_line && i == cursor_off;
+                if i >= line.len() && !at_cursor { break; }
+                let w = if i < line.len() && line[i].attrs & WIDE != 0 { 2 } else { 1 };
+                if row.len() + w > new_cols {
+                    // Wide char doesn't fit: leave a pad cell so copy doesn't see a space.
+                    while row.len() < new_cols { row.push(Cell { attrs: WRAP_PAD, ..Cell::BLANK }); }
+                    out.push((std::mem::replace(&mut row, Vec::with_capacity(new_cols)), true));
+                }
+                if at_cursor { cursor_new = (out.len(), row.len()); }
+                if i >= line.len() { break; }
+                row.push(line[i]);
+                if w == 2 { row.push(line.get(i + 1).copied().unwrap_or(Cell { ch: ' ', attrs: WIDE_CONT, ..Cell::BLANK })); i += 1; }
+                i += 1;
+            }
+            out.push((row, false));
+        }
+        if has_block && !emitted { emit_block(&mut out, &mut cursor_new); }
+
+        // 3. Last `new_rows` rows become the screen; the rest becomes scrollback.
+        let start = out.len().saturating_sub(new_rows).min(cursor_new.0);
+        self.scrollback.clear();
+        self.scrollback_wrapped.clear();
+        let mut tail = out.split_off(start);
+        for (mut cells, wrapped) in out {
+            if !wrapped {
+                cells.truncate(cells.iter().rposition(|c| *c != Cell::BLANK).map_or(0, |k| k + 1));
+            }
+            cells.shrink_to_fit();
+            self.scrollback.push_back(cells);
+            self.scrollback_wrapped.push_back(wrapped);
+        }
+        while self.scrollback.len() > self.scrollback_max {
+            self.scrollback.pop_front();
+            self.scrollback_wrapped.pop_front();
+        }
+        // Keep ids valid: base = scrolled_total - scrollback.len() must not underflow.
+        self.scrolled_total = self.scrolled_total.max(self.scrollback.len() as u64);
+
+        tail.truncate(new_rows);
+        self.grid = tail.into_iter().map(|(mut cells, wrapped)| {
+            cells.resize(new_cols, Cell::BLANK);
+            Row { cells, dirty: true, wrapped }
+        }).collect();
+        while self.grid.len() < new_rows { self.grid.push(Row::new(new_cols, Color::DEFAULT)); }
+        self.cur_row = cursor_new.0 - start;
+        self.cur_col = cursor_new.1.min(new_cols - 1);
+        self.saved = Saved::default();
+    }
+
+    pub fn mark_all_dirty(&mut self) { for r in &mut self.grid { r.dirty = true; } }
+
+    /// Heap bytes held by scrollback cell storage.
+    #[cfg(test)]
+    pub fn scrollback_bytes(&self) -> usize {
+        self.scrollback.iter().map(|r| r.capacity() * std::mem::size_of::<Cell>()).sum()
+    }
+
+    fn blank_row(&self) -> Row { Row::new(self.cols, self.bg) }
+
+    fn scroll_up(&mut self, n: usize) {
+        let n = n.min(self.bot - self.top + 1);
+        for _ in 0..n {
+            let blank = self.blank_row();
+            let old = self.grid.remove(self.top);
+            if self.top == 0 && !self.on_alt { self.push_scrollback(old.cells, old.wrapped); }
+            self.grid.insert(self.bot, blank);
+        }
+        for r in &mut self.grid[self.top..=self.bot] { r.dirty = true; }
+    }
+
+    fn scroll_down(&mut self, n: usize) {
+        let n = n.min(self.bot - self.top + 1);
+        for _ in 0..n {
+            let blank = self.blank_row();
+            self.grid.remove(self.bot);
+            self.grid.insert(self.top, blank);
+        }
+        for r in &mut self.grid[self.top..=self.bot] { r.dirty = true; }
+    }
+
+    fn linefeed(&mut self) {
+        if self.cur_row == self.bot { self.scroll_up(1); } else if self.cur_row + 1 < self.rows { self.cur_row += 1; }
+    }
+
+    fn reverse_index(&mut self) {
+        if self.cur_row == self.top { self.scroll_down(1); } else if self.cur_row > 0 { self.cur_row -= 1; }
+    }
+
+    fn erase_cells(&mut self, row: usize, from: usize, to: usize) {
+        let bg = self.bg;
+        let r = &mut self.grid[row];
+        for c in &mut r.cells[from..to.min(self.cols)] { *c = Cell { bg, ..Cell::BLANK }; }
+        if to >= self.cols { r.wrapped = false; }
+        r.dirty = true;
+    }
+
+    fn put(&mut self, ch: char, width: usize) {
+        if self.wrap_pending {
+            if self.autowrap {
+                self.grid[self.cur_row].dirty = true;
+                self.grid[self.cur_row].wrapped = true;
+                self.cur_col = 0;
+                self.linefeed();
+            }
+            self.wrap_pending = false;
+        }
+        if self.cur_col + width > self.cols {
+            // Wide char doesn't fit on the last column: wrap first.
+            if !self.autowrap { return; }
+            self.erase_cells(self.cur_row, self.cur_col, self.cols);
+            let (r, c) = (self.cur_row, self.cur_col);
+            for cell in &mut self.grid[r].cells[c..] { cell.attrs |= WRAP_PAD; }
+            self.grid[r].wrapped = true;
+            self.cur_col = 0;
+            self.linefeed();
+        }
+        let (row, col) = (self.cur_row, self.cur_col);
+        // Overwriting half of a wide char blanks its partner.
+        let cells = &mut self.grid[row].cells;
+        if cells[col].attrs & WIDE_CONT != 0 && col > 0 { cells[col - 1] = Cell::BLANK; }
+        if cells[col].attrs & WIDE != 0 && col + 1 < self.cols { cells[col + 1] = Cell::BLANK; }
+        let base = self.attrs & !(WIDE | WIDE_CONT);
+        cells[col] = Cell { ch, ext: 0, attrs: base | if width == 2 { WIDE } else { 0 }, fg: self.fg, bg: self.bg };
+        if width == 2 {
+            if col + 2 < self.cols && cells[col + 2].attrs & WIDE_CONT != 0 { cells[col + 2] = Cell::BLANK; }
+            cells[col + 1] = Cell { ch: ' ', ext: 0, attrs: base | WIDE_CONT, fg: self.fg, bg: self.bg };
+        }
+        self.grid[row].dirty = true;
+        if col + width >= self.cols { self.cur_col = self.cols - 1; self.wrap_pending = true; }
+        else { self.cur_col = col + width; }
+    }
+
+    /// Attach a zero-width char (Thai vowel/tone mark, VS, ZWJ...) to the previous cell.
+    fn attach_combining(&mut self, ch: char) {
+        let mut col = if self.wrap_pending { self.cur_col } else { self.cur_col.saturating_sub(1) };
+        let row = self.cur_row;
+        if self.grid[row].cells[col].attrs & WIDE_CONT != 0 && col > 0 { col -= 1; }
+        let cell = self.grid[row].cells[col];
+        if cell.ch == ' ' && cell.ext == 0 && self.cur_col == 0 && !self.wrap_pending { return; }
+        let mut cluster: Vec<char> = self.cluster(cell.ext).to_vec();
+        if cluster.len() >= 8 { return; } // pathological zalgo guard
+        cluster.push(ch);
+        let ext = self.intern(cluster);
+        let c = &mut self.grid[row].cells[col];
+        c.ext = ext;
+        self.grid[row].dirty = true;
+    }
+
+    fn sgr(&mut self, params: &Params) {
+        let flat: Vec<u16> = params.iter().flat_map(|p| p.iter().copied()).collect();
+        if flat.is_empty() { self.attrs = 0; self.fg = Color::DEFAULT; self.bg = Color::DEFAULT; return; }
+        let mut i = 0;
+        while i < flat.len() {
+            let p = flat[i];
+            match p {
+                0 => { self.attrs = 0; self.fg = Color::DEFAULT; self.bg = Color::DEFAULT; }
+                1 => self.attrs |= BOLD,
+                2 => self.attrs |= DIM,
+                3 => self.attrs |= ITALIC,
+                4 => self.attrs |= UNDERLINE,
+                7 => self.attrs |= INVERSE,
+                9 => self.attrs |= STRIKE,
+                22 => self.attrs &= !(BOLD | DIM),
+                23 => self.attrs &= !ITALIC,
+                24 => self.attrs &= !UNDERLINE,
+                27 => self.attrs &= !INVERSE,
+                29 => self.attrs &= !STRIKE,
+                30..=37 => self.fg = Color::idx((p - 30) as u8),
+                39 => self.fg = Color::DEFAULT,
+                40..=47 => self.bg = Color::idx((p - 40) as u8),
+                49 => self.bg = Color::DEFAULT,
+                90..=97 => self.fg = Color::idx((p - 90 + 8) as u8),
+                100..=107 => self.bg = Color::idx((p - 100 + 8) as u8),
+                38 | 48 => {
+                    let target_fg = p == 38;
+                    let col = match flat.get(i + 1) {
+                        Some(5) => { let c = flat.get(i + 2).map(|&v| Color::idx(v as u8)); i += 2; c }
+                        Some(2) => {
+                            // Handles both 38;2;r;g;b and 38:2::r:g:b (colorspace slot) forms.
+                            let rest = &flat[i + 2..];
+                            let off = if rest.len() >= 4 && params.iter().any(|p| p.len() > 4) { 1 } else { 0 };
+                            let c = if rest.len() >= off + 3 {
+                                Some(Color::rgb(rest[off] as u8, rest[off + 1] as u8, rest[off + 2] as u8))
+                            } else { None };
+                            i += 1 + off + 3;
+                            c
+                        }
+                        _ => None,
+                    };
+                    if let Some(c) = col { if target_fg { self.fg = c } else { self.bg = c } }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    fn set_mode(&mut self, params: &Params, private: bool, on: bool) {
+        for p in params.iter().flat_map(|p| p.iter().copied()) {
+            if !private { continue; }
+            match p {
+                1 => self.app_cursor = on,
+                6 => { self.origin = on; self.goto(0, 0); }
+                7 => self.autowrap = on,
+                25 => self.cursor_visible = on,
+                1000 => self.mouse = if on { MouseMode::Press } else { MouseMode::Off },
+                1002 => self.mouse = if on { MouseMode::Drag } else { MouseMode::Off },
+                1003 => self.mouse = if on { MouseMode::Motion } else { MouseMode::Off },
+                1006 => self.mouse_sgr = on,
+                2004 => self.bracketed_paste = on,
+                47 | 1047 => self.switch_alt(on, false),
+                1048 => if on { self.saved = self.save_cursor() } else { self.restore_cursor(self.saved) },
+                1049 => self.switch_alt(on, true),
+                _ => {}
+            }
+        }
+    }
+
+    fn save_cursor(&self) -> Saved {
+        Saved { row: self.cur_row, col: self.cur_col, attrs: self.attrs, fg: self.fg, bg: self.bg }
+    }
+    fn restore_cursor(&mut self, s: Saved) {
+        self.cur_row = s.row.min(self.rows - 1);
+        self.cur_col = s.col.min(self.cols - 1);
+        self.attrs = s.attrs; self.fg = s.fg; self.bg = s.bg;
+        self.wrap_pending = false;
+    }
+
+    fn switch_alt(&mut self, on: bool, save: bool) {
+        if on == self.on_alt { return; }
+        self.at_prompt = false;
+        if on {
+            if save { self.alt_saved = self.save_cursor(); }
+            let blank: Vec<Row> = (0..self.rows).map(|_| Row::new(self.cols, Color::DEFAULT)).collect();
+            self.alt_grid = std::mem::replace(&mut self.grid, blank);
+        } else {
+            self.grid = std::mem::take(&mut self.alt_grid); // frees alt memory when unused
+            if save { let s = self.alt_saved; self.restore_cursor(s); }
+        }
+        self.on_alt = on;
+        self.top = 0; self.bot = self.rows - 1;
+        for r in &mut self.grid { r.dirty = true; }
+    }
+
+    fn goto(&mut self, row: usize, col: usize) {
+        let (r0, r1) = if self.origin { (self.top, self.bot) } else { (0, self.rows - 1) };
+        self.cur_row = (r0 + row).min(r1);
+        self.cur_col = col.min(self.cols - 1);
+        self.wrap_pending = false;
+    }
+
+}
+
+fn arg(params: &Params, n: usize, default: usize) -> usize {
+    match params.iter().nth(n).and_then(|p| p.first()).copied() {
+        Some(0) | None => default,
+        Some(v) => v as usize,
+    }
+}
+
+impl Perform for Term {
+    fn print(&mut self, c: char) {
+        match c.width() {
+            Some(0) | None => self.attach_combining(c),
+            Some(w) => { self.put(c, w); self.last_printed = Some(c); }
+        }
+    }
+
+    fn execute(&mut self, byte: u8) {
+        match byte {
+            0x08 => { self.cur_col = self.cur_col.saturating_sub(1); self.wrap_pending = false; }
+            0x09 => {
+                let mut c = self.cur_col + 1;
+                while c < self.cols - 1 && !self.tabs[c] { c += 1; }
+                self.cur_col = c.min(self.cols - 1);
+                self.wrap_pending = false;
+            }
+            0x0A..=0x0C => { self.linefeed(); self.wrap_pending = false; }
+            0x0D => { self.cur_col = 0; self.wrap_pending = false; }
+            _ => {}
+        }
+    }
+
+    fn csi_dispatch(&mut self, params: &Params, inter: &[u8], _ignore: bool, action: char) {
+        let private = inter.first() == Some(&b'?');
+        if !inter.is_empty() && !private {
+            return; // e.g. CSI SP q (cursor style) — ignored in v1
+        }
+        let n1 = arg(params, 0, 1);
+        match action {
+            'A' => { self.cur_row = self.cur_row.saturating_sub(n1).max(if self.cur_row >= self.top { self.top } else { 0 }); self.wrap_pending = false; }
+            'B' | 'e' => { self.cur_row = (self.cur_row + n1).min(if self.cur_row <= self.bot { self.bot } else { self.rows - 1 }); self.wrap_pending = false; }
+            'C' | 'a' => { self.cur_col = (self.cur_col + n1).min(self.cols - 1); self.wrap_pending = false; }
+            'D' => { self.cur_col = self.cur_col.saturating_sub(n1); self.wrap_pending = false; }
+            'E' => { self.cur_row = (self.cur_row + n1).min(self.rows - 1); self.cur_col = 0; self.wrap_pending = false; }
+            'F' => { self.cur_row = self.cur_row.saturating_sub(n1); self.cur_col = 0; self.wrap_pending = false; }
+            'G' | '`' => { self.cur_col = (n1 - 1).min(self.cols - 1); self.wrap_pending = false; }
+            'H' | 'f' => self.goto(n1 - 1, arg(params, 1, 1) - 1),
+            'd' => { let c = self.cur_col; self.goto(n1 - 1, c); }
+            'J' => {
+                let (r, c) = (self.cur_row, self.cur_col);
+                match arg(params, 0, 0).min(3) {
+                    0 => { self.erase_cells(r, c, self.cols); for i in r + 1..self.rows { self.erase_cells(i, 0, self.cols); } }
+                    1 => { for i in 0..r { self.erase_cells(i, 0, self.cols); } self.erase_cells(r, 0, c + 1); }
+                    2 => for i in 0..self.rows { self.erase_cells(i, 0, self.cols); },
+                    _ => { self.scrollback.clear(); self.scrollback_wrapped.clear(); }
+                }
+            }
+            'K' => {
+                let (r, c) = (self.cur_row, self.cur_col);
+                match params.iter().next().and_then(|p| p.first()).copied().unwrap_or(0) {
+                    0 => self.erase_cells(r, c, self.cols),
+                    1 => self.erase_cells(r, 0, c + 1),
+                    _ => self.erase_cells(r, 0, self.cols),
+                }
+            }
+            'L' | 'M' if self.cur_row >= self.top && self.cur_row <= self.bot => {
+                let (saved_top, n) = (self.top, n1.min(self.bot - self.cur_row + 1));
+                self.top = self.cur_row;
+                if action == 'L' { self.scroll_down(n) } else { self.scroll_up(n) }
+                self.top = saved_top;
+                self.cur_col = 0; self.wrap_pending = false;
+            }
+            '@' => {
+                let (r, c, n) = (self.cur_row, self.cur_col, n1.min(self.cols - self.cur_col));
+                let row = &mut self.grid[r];
+                row.cells.truncate(self.cols - n);
+                for _ in 0..n { row.cells.insert(c, Cell { bg: self.bg, ..Cell::BLANK }); }
+                row.dirty = true;
+            }
+            'P' => {
+                let (r, c, n) = (self.cur_row, self.cur_col, n1.min(self.cols - self.cur_col));
+                let row = &mut self.grid[r];
+                row.cells.drain(c..c + n);
+                row.cells.resize(self.cols, Cell { bg: self.bg, ..Cell::BLANK });
+                row.dirty = true;
+            }
+            'X' => { let (r, c) = (self.cur_row, self.cur_col); self.erase_cells(r, c, c + n1); }
+            'S' => self.scroll_up(n1),
+            'T' => self.scroll_down(n1),
+            'm' => self.sgr(params),
+            'h' => self.set_mode(params, private, true),
+            'l' => self.set_mode(params, private, false),
+            'r' => {
+                let top = arg(params, 0, 1) - 1;
+                let bot = arg(params, 1, self.rows).min(self.rows) - 1;
+                if top < bot { self.top = top; self.bot = bot; self.goto(0, 0); }
+            }
+            's' => self.saved = self.save_cursor(),
+            'u' => self.restore_cursor(self.saved),
+            'n' => match arg(params, 0, 0) {
+                5 => self.reply.extend_from_slice(b"\x1b[0n"),
+                6 => {
+                    let r = if self.origin { self.cur_row - self.top } else { self.cur_row };
+                    self.reply.extend_from_slice(format!("\x1b[{};{}R", r + 1, self.cur_col + 1).as_bytes());
+                }
+                _ => {}
+            },
+            'c' if !private => self.reply.extend_from_slice(b"\x1b[?62;c"),
+            'b' => if let Some(ch) = self.last_printed { for _ in 0..n1.min(4096) { self.print(ch); } },
+            _ => {}
+        }
+    }
+
+    fn esc_dispatch(&mut self, inter: &[u8], _ignore: bool, byte: u8) {
+        if !inter.is_empty() { return; }
+        match byte {
+            b'7' => self.saved = self.save_cursor(),
+            b'8' => self.restore_cursor(self.saved),
+            b'D' => self.linefeed(),
+            b'E' => { self.cur_col = 0; self.linefeed(); }
+            b'M' => self.reverse_index(),
+            b'H' => { if self.cur_col < self.tabs.len() { self.tabs[self.cur_col] = true; } }
+            b'c' => {
+                let (c, r, sb) = (self.cols, self.rows, self.scrollback_max);
+                let reply = std::mem::take(&mut self.reply);
+                *self = Term::new(c, r, sb);
+                self.reply = reply;
+            }
+            _ => {}
+        }
+    }
+
+    fn osc_dispatch(&mut self, params: &[&[u8]], _bell: bool) {
+        if params.first() == Some(&&b"133"[..]) {
+            // Semantic prompt marks: A = prompt start, B = input start, C = command output
+            // start, D = command finished.
+            self.integrated = true;
+            match params.get(1).and_then(|p| p.first()) {
+                Some(b'A') => { self.at_prompt = !self.on_alt; self.prompt_start = self.scrolled_total + self.cur_row as u64; }
+                Some(b'C' | b'D') => self.at_prompt = false,
+                _ => {}
+            }
+            return;
+        }
+        if let (Some(&[b'0' | b'2']), Some(t)) = (params.first().map(|p| &p[..]), params.get(1)) {
+            self.title = Some(String::from_utf8_lossy(t).into_owned());
+            self.title_dirty = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feed(t: &mut Term, s: &str) {
+        let mut p = vte::Parser::new();
+        p.advance(t, s.as_bytes());
+    }
+    fn line(t: &Term, r: usize) -> String {
+        t.grid[r].cells.iter().filter(|c| c.attrs & WIDE_CONT == 0).map(|c| {
+            let mut s = c.ch.to_string();
+            s.extend(t.cluster(c.ext));
+            s
+        }).collect::<String>().trim_end().to_string()
+    }
+
+    #[test]
+    fn ascii_and_newline() {
+        let mut t = Term::new(10, 3, 100);
+        feed(&mut t, "hi\r\nyo");
+        assert_eq!(line(&t, 0), "hi");
+        assert_eq!(line(&t, 1), "yo");
+    }
+
+    #[test]
+    fn cjk_is_double_width() {
+        let mut t = Term::new(10, 2, 0);
+        feed(&mut t, "日本語a");
+        assert_eq!(t.cur_col, 7);
+        assert!(t.grid[0].cells[0].attrs & WIDE != 0);
+        assert!(t.grid[0].cells[1].attrs & WIDE_CONT != 0);
+        assert_eq!(line(&t, 0), "日本語a");
+    }
+
+    #[test]
+    fn wide_char_wraps_at_edge() {
+        let mut t = Term::new(5, 3, 0);
+        feed(&mut t, "abcd日");
+        assert_eq!(line(&t, 0), "abcd");
+        assert_eq!(line(&t, 1), "日");
+    }
+
+    #[test]
+    fn thai_marks_attach_to_base() {
+        let mut t = Term::new(20, 2, 0);
+        feed(&mut t, "ที่นี่"); // ท ี ่ น ี ่
+        assert_eq!(t.cur_col, 2, "two base consonants only");
+        assert_eq!(line(&t, 0), "ที่นี่");
+        assert_eq!(t.cluster(t.grid[0].cells[0].ext), &['\u{0E35}', '\u{0E48}']);
+    }
+
+    #[test]
+    fn sgr_truecolor_and_reset() {
+        let mut t = Term::new(10, 2, 0);
+        feed(&mut t, "\x1b[38;2;1;2;3mA\x1b[0mB");
+        assert_eq!(t.grid[0].cells[0].fg, Color::rgb(1, 2, 3));
+        assert_eq!(t.grid[0].cells[1].fg, Color::DEFAULT);
+    }
+
+    #[test]
+    fn scrollback_and_alt_screen() {
+        let mut t = Term::new(5, 2, 10);
+        feed(&mut t, "a\r\nb\r\nc");
+        assert_eq!(t.scrollback.len(), 1);
+        feed(&mut t, "\x1b[?1049hZ");
+        assert_eq!(line(&t, 1), " Z");
+        feed(&mut t, "\x1b[?1049l");
+        assert_eq!(line(&t, 1), "c");
+    }
+
+    #[test]
+    fn cursor_position_report() {
+        let mut t = Term::new(10, 5, 0);
+        feed(&mut t, "\x1b[3;4H\x1b[6n");
+        assert_eq!(t.reply, b"\x1b[3;4R");
+    }
+
+    #[test]
+    fn bracketed_paste_and_mouse_modes() {
+        let mut t = Term::new(10, 5, 0);
+        feed(&mut t, "\x1b[?2004h\x1b[?1002h\x1b[?1006h");
+        assert!(t.bracketed_paste && t.mouse_sgr);
+        assert_eq!(t.mouse, MouseMode::Drag);
+    }
+
+    #[test]
+    fn stable_ids_text_and_words() {
+        let mut t = Term::new(12, 2, 10);
+        feed(&mut t, "hello world\r\nline two\r\nthree");
+        assert_eq!(t.scrolled_total, 1);
+        // "hello world" scrolled into scrollback; its id is 0, live rows are 1 and 2.
+        assert_eq!(t.text_range((0, 0), (0, 4)), "hello");
+        assert_eq!(t.text_range((0, 6), (1, 3)), "world\nline");
+        assert_eq!(t.word_bounds(0, 7), (6, 10));
+        assert_eq!(t.word_bounds(2, 1), (0, 4));
+    }
+
+    #[test]
+    fn preedit_cells_thai_and_cjk() {
+        let mut t = Term::new(10, 2, 0);
+        let cells = t.make_cells("ก็日", UNDERLINE);
+        assert_eq!(cells.len(), 3, "ก+mark is one cell, 日 is two");
+        assert_eq!(t.cluster(cells[0].ext), &['\u{0E47}']);
+        assert!(cells[1].attrs & WIDE != 0 && cells[2].attrs & WIDE_CONT != 0);
+    }
+
+    #[test]
+    fn scrollback_rows_are_trimmed() {
+        let mut t = Term::new(200, 5, 1000);
+        for i in 0..2000 { feed(&mut t, &format!("line {i}\r\n")); }
+        assert_eq!(t.scrollback.len(), 1000);
+        let per_row = t.scrollback_bytes() / 1000;
+        assert!(per_row < 16 * 16, "rows should be ~10 cells, not 200: {per_row} bytes");
+        // Text extraction still works on trimmed rows.
+        let first = t.scrolled_total - t.scrollback.len() as u64;
+        assert!(t.text_range((first, 0), (first, 199)).starts_with("line "));
+    }
+
+    /// Throughput of the parser+grid on mixed ASCII/Thai/CJK output. Run: cargo test --release bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_parser_throughput() {
+        let line = "drwxr-xr-x  5 user staff 160 Nov 27 11:00 \x1b[1;34mmac_terminal\x1b[0m  ที่นี่ 日本語 中文\r\n";
+        let data: Vec<u8> = line.as_bytes().iter().copied().cycle().take(line.len() * 200_000).collect();
+        let mut t = Term::new(120, 40, 5000);
+        let mut p = vte::Parser::new();
+        let start = std::time::Instant::now();
+        for chunk in data.chunks(65536) { p.advance(&mut t, chunk); }
+        let secs = start.elapsed().as_secs_f64();
+        println!("{:.1} MB in {:.3}s = {:.0} MB/s", data.len() as f64 / 1e6, secs, data.len() as f64 / 1e6 / secs);
+    }
+
+    #[test]
+    fn copy_joins_soft_wrapped_lines() {
+        let mut t = Term::new(5, 4, 10);
+        feed(&mut t, "abcdefghijkl\r\nnext");
+        // rows: "abcde"(wrapped) "fghij"(wrapped) "kl" "next"
+        assert_eq!(t.text_range((0, 0), (3, 3)), "abcdefghijkl\nnext");
+        // A hard newline is preserved even when both rows are short.
+        let mut t = Term::new(5, 3, 10);
+        feed(&mut t, "ab\r\ncd");
+        assert_eq!(t.text_range((0, 0), (1, 4)), "ab\ncd");
+    }
+
+    #[test]
+    fn wrapped_flag_survives_scrollback_and_wide_pad() {
+        let mut t = Term::new(5, 2, 10);
+        feed(&mut t, "abcdefghij\r\nxyz\r\nlast"); // first two rows scroll off
+        assert!(t.scrollback.len() >= 2);
+        let first = t.scrolled_total - t.scrollback.len() as u64;
+        assert_eq!(t.text_range((first, 0), (first + 2, 4)), "abcdefghij\nxyz");
+        // Wide char that doesn't fit leaves a pad cell that must not become a space.
+        let mut t = Term::new(5, 3, 10);
+        feed(&mut t, "abcd日本");
+        assert_eq!(t.text_range((0, 0), (1, 4)), "abcd日本");
+    }
+
+    #[test]
+    fn erase_to_eol_clears_wrap_link() {
+        let mut t = Term::new(5, 3, 10);
+        feed(&mut t, "abcdefg\x1b[1;1H\x1b[K"); // erase row 0 from col 0 to end
+        assert!(!t.row_wrapped(0));
+    }
+
+    fn screen_text(t: &Term) -> Vec<String> {
+        (0..t.rows).map(|r| line(t, r)).collect()
+    }
+    fn all_text(t: &Term) -> String {
+        let first = t.scrolled_total - t.scrollback.len() as u64;
+        t.text_range((first, 0), (t.scrolled_total + t.rows as u64 - 1, t.cols - 1))
+    }
+
+    #[test]
+    fn reflow_narrower_and_wider_roundtrip() {
+        let mut t = Term::new(10, 3, 100);
+        feed(&mut t, "hello world foo\r\nxyz");
+        t.resize(5, 3);
+        assert_eq!(all_text(&t).trim_end(), "hello world foo\nxyz");
+        // top row pushed into scrollback, nothing lost
+        assert_eq!(t.scrollback.len(), 1);
+        assert_eq!(screen_text(&t), [" worl", "d foo", "xyz"].map(String::from));
+        t.resize(20, 3);
+        assert_eq!(screen_text(&t)[..2], ["hello world foo", "xyz"].map(String::from));
+        assert_eq!(t.scrollback.len(), 0, "wider window pulls history back");
+    }
+
+    #[test]
+    fn reflow_keeps_cursor_on_same_char() {
+        let mut t = Term::new(10, 3, 10);
+        feed(&mut t, "abc");
+        t.resize(2, 3);
+        assert_eq!((t.cur_row, t.cur_col), (1, 1)); // "ab" / "c|"
+        // Widening keeps the cursor line's rows (so a shell redraw lands right); same character.
+        t.resize(10, 3);
+        assert_eq!((t.cur_row, t.cur_col), (1, 1));
+        assert_eq!(all_text(&t).trim_end(), "abc");
+        // A line that isn't the cursor's does rejoin when widening.
+        let mut t = Term::new(10, 4, 10);
+        feed(&mut t, "abc def ghi jkl\r\n$ ");
+        t.resize(5, 4);
+        t.resize(30, 4);
+        assert_eq!(screen_text(&t)[0], "abc def ghi jkl");
+    }
+
+    #[test]
+    fn reflow_wide_chars_never_split() {
+        let mut t = Term::new(6, 4, 10);
+        feed(&mut t, "ab日本c");
+        t.resize(3, 4); // "ab"+pad / "日"+pad / "本c"
+        assert_eq!(all_text(&t).trim_end(), "ab日本c");
+        for r in 0..t.rows {
+            for (c, cell) in t.grid[r].cells.iter().enumerate() {
+                if cell.attrs & WIDE != 0 { assert!(t.grid[r].cells[c + 1].attrs & WIDE_CONT != 0); }
+            }
+        }
+    }
+
+    #[test]
+    fn reflow_keeps_thai_clusters_and_hard_newlines() {
+        let mut t = Term::new(8, 5, 10);
+        feed(&mut t, "ที่นี่ผ่านไป\r\nok");
+        t.resize(4, 5);
+        assert_eq!(all_text(&t).trim_end(), "ที่นี่ผ่านไป\nok");
+        assert!(t.cluster(t.grid[0].cells[0].ext).len() <= 2);
+    }
+
+    /// Reflow cost with a full scrollback. Run: cargo test --release bench_reflow -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_reflow() {
+        let mut t = Term::new(120, 40, 5000);
+        let mut p = vte::Parser::new();
+        for i in 0..8000 {
+            p.advance(&mut t, format!("line {i} ที่นี่ 日本語 /usr/local/some/long/path/that/goes/on/and/on/for/a/while/{i}\r\n").as_bytes());
+        }
+        let start = std::time::Instant::now();
+        let widths = [100, 90, 80, 70, 60, 70, 80, 90, 100, 120];
+        for w in widths { t.resize(w, 40); }
+        let per = start.elapsed().as_secs_f64() * 1000.0 / widths.len() as f64;
+        println!("{} lines in history, {per:.2} ms per resize step", t.scrollback.len());
+    }
+
+    /// Random resize sequences must never lose or duplicate text.
+    #[test]
+    fn reflow_fuzz_never_loses_text() {
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        let mut rnd = |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n as u64) as usize };
+        for case in 0..200 {
+            let (c0, r0) = (5 + rnd(40), 2 + rnd(12));
+            let mut t = Term::new(c0, r0, 100_000);
+            let mut p = vte::Parser::new();
+            let n = 1 + rnd(30);
+            let words = ["ab", "hello", "ที่นี่", "日本語", "x", "/usr/local/bin", "ก็"];
+            for i in 0..n {
+                let mut l = format!("{i}:");
+                for _ in 0..rnd(12) { l.push_str(words[rnd(words.len())]); l.push(' '); }
+                p.advance(&mut t, format!("{}\r\n", l.trim_end()).as_bytes());
+            }
+            let before = all_text(&t).trim_end().to_string();
+            for step in 0..8 {
+                let (c, r) = (2 + rnd(60), 1 + rnd(20));
+                t.resize(c, r);
+                let after = all_text(&t).trim_end().to_string();
+                assert_eq!(after, before, "case {case} step {step}: resize to {c}x{r} changed text");
+                assert!(t.cur_row < t.rows && t.cur_col < t.cols);
+            }
+        }
+    }
+
+    #[test]
+    fn reflow_cursor_past_end_of_text() {
+        // Prompt "$ " leaves the cursor after a trailing (trimmed) space.
+        let mut t = Term::new(40, 10, 100);
+        feed(&mut t, "a\r\nb\r\n$ ");
+        assert_eq!((t.cur_row, t.cur_col), (2, 2));
+        t.resize(30, 10);
+        assert_eq!((t.cur_row, t.cur_col), (2, 2), "cursor must not jump to the top-left");
+        t.resize(2, 10); // narrower than the cursor offset
+        assert_eq!(all_text(&t).trim_end(), "a\nb\n$");
+        let (r, c) = (t.cur_row, t.cur_col);
+        assert!(r >= 2 && c <= 1, "cursor stays after the prompt: {r},{c}");
+        // Cursor far to the right of the text.
+        let mut t = Term::new(20, 5, 10);
+        feed(&mut t, "x\x1b[1;15H");
+        t.resize(8, 5);
+        assert_eq!((t.cur_row, t.cur_col), (1, 6));
+    }
+
+    #[test]
+    fn widening_keeps_cursor_line_rows_for_shell_redraw() {
+        // Prompt wrapped over 3 rows at 15 cols; cursor on its last row.
+        let mut t = Term::new(15, 8, 100);
+        feed(&mut t, "out1\r\nout2\r\n0123456789abcdefghijklmnopqrst> ");
+        let (r0, c0) = (t.cur_row, t.cur_col);
+        t.resize(60, 8);
+        // Same rows as before (not joined), so a shell moving up 2 rows lands on the prompt's first row.
+        assert_eq!((t.cur_row, t.cur_col), (r0, c0));
+        assert!(t.row_wrapped(t.scrolled_total + (r0 - 1) as u64));
+        // Older output still reflows normally and nothing is lost.
+        assert!(all_text(&t).starts_with("out1\nout2\n0123456789abcdefghijklmnopqrst>"));
+        // Simulate zsh: up 2, clear below, redraw -> out1/out2 intact.
+        feed(&mut t, "\r\r\x1b[A\x1b[A\x1b[J0123456789abcdefghijklmnopqrst> "); // exact bytes zsh sent in our capture
+        assert_eq!(&screen_text(&t)[..3], ["out1", "out2", "0123456789abcdefghijklmnopqrst>"].map(String::from));
+    }
+
+    const A: &str = "\x1b]133;A\x07";
+    const B: &str = "\x1b]133;B\x07";
+    const C: &str = "\x1b]133;C\x07";
+
+    #[test]
+    fn osc133_marks_track_prompt_state() {
+        let mut t = Term::new(20, 5, 10);
+        assert!(!t.integrated && !t.at_prompt);
+        feed(&mut t, &format!("{A}$ {B}"));
+        assert!(t.integrated && t.at_prompt);
+        feed(&mut t, &format!("ls\r\n{C}out\r\n"));
+        assert!(!t.at_prompt, "command running: not at a prompt");
+        feed(&mut t, "\x1b]133;D\x07");
+        assert!(!t.at_prompt);
+    }
+
+    #[test]
+    fn shrink_at_marked_prompt_leaves_no_ghost_prompt() {
+        let prompt = "0123456789abcdefghij> "; // 22 cells: wraps at 20 cols
+        let mut t = Term::new(20, 8, 100);
+        feed(&mut t, &format!("one two three four five\r\n{A}{prompt}{B}"));
+        let (r0, c0) = (t.cur_row, t.cur_col);
+        t.resize(10, 8);
+        // Output above reflows from 2 to 3 rows (+1); the prompt block keeps its 2 rows (cropped),
+        // so the cursor is still on the prompt's last row.
+        assert_eq!((t.cur_row, t.cur_col), (r0 + 1, c0.min(9)));
+        // zsh redraw after SIGWINCH: \r\r, up (rows-1 = 1), clear below, repaint at the new width.
+        feed(&mut t, &format!("\r\r\x1b[A\x1b[J{A}{prompt}{B}"));
+        let txt = all_text(&t);
+        assert_eq!(txt.matches("0123456789").count(), 1, "ghost prompt left behind:\n{txt}");
+        assert!(txt.starts_with("one two three four five\n0123456789abcdefghij>"), "{txt}");
+    }
+
+    #[test]
+    fn widen_at_marked_prompt_and_running_command() {
+        let prompt = "0123456789abcdefghij> ";
+        let mut t = Term::new(10, 8, 100);
+        feed(&mut t, &format!("one two three\r\n{A}{prompt}{B}"));
+        t.resize(40, 8);
+        feed(&mut t, &format!("\r\r\x1b[A\x1b[A\x1b[J{A}{prompt}{B}"));
+        let txt = all_text(&t);
+        assert_eq!(txt.matches("0123456789").count(), 1, "{txt}");
+        assert!(txt.starts_with("one two three\n0123456789abcdefghij>"), "{txt}");
+
+        // While a command runs (after mark C) there is no prompt block: output reflows, nothing cropped.
+        let mut t = Term::new(20, 8, 100);
+        feed(&mut t, &format!("{A}$ {B}cat\r\n{C}0123456789abcdefghijKLMNOP"));
+        assert!(!t.at_prompt);
+        t.resize(10, 8);
+        assert_eq!(all_text(&t).trim_end(), "$ cat\n0123456789abcdefghijKLMNOP");
+    }
+}

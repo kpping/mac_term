@@ -1,0 +1,1002 @@
+//! AppKit window, view, input, and the event loop (libdispatch read source on the PTY fd).
+//! Idle cost: zero — the process sleeps in the run loop until the PTY, a key,
+//! or a window event wakes it.
+use std::cell::{Cell as StdCell, RefCell};
+use std::collections::HashMap;
+use std::ffi::c_void;
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::*;
+use objc2_foundation::*;
+use objc2_quartz_core::CAMetalLayer;
+
+use crate::gpu::{pad_px, Gpu, Renderer, ViewParams};
+use crate::pty::Pty;
+use crate::term::{Cell, MouseMode, Term, UNDERLINE};
+
+const SCROLLBACK: usize = 5000;
+/// Treat Option as Meta (ESC prefix) like iTerm's "Esc+" mode. Needed for Option+arrow word jumps.
+const OPTION_AS_META: bool = true;
+/// Minimum time between frames while output streams in (~125 fps). Input-driven redraws are never delayed.
+const MIN_FRAME: std::time::Duration = std::time::Duration::from_millis(8);
+/// Drag auto-scroll tick (only runs while the mouse is held outside the text area).
+const AUTOSCROLL_TICK_MS: i64 = 50;
+const NOT_FOUND: usize = isize::MAX as usize;
+
+type Pos = (u64, usize); // (stable row id, column)
+
+#[derive(Clone, Copy)]
+struct Selection {
+    anchor: Pos,
+    head: Pos,
+    mode: u8, // 1 = cells, 2 = words, 3 = lines
+}
+
+/// One terminal window (or tab): its grid, shell, renderer and view state.
+struct Win {
+    id: u64,
+    term: Term,
+    parser: vte::Parser,
+    pty: Pty,
+    rend: Renderer,
+    window: Retained<NSWindow>,
+    /// Kept alive here because NSWindow only holds its delegate weakly.
+    _delegate: Retained<WinDelegate>,
+    /// libdispatch read source on the PTY fd.
+    src: *mut c_void,
+    /// Drawable size in pixels, backing scale, cell size (px) and padding (px) at that scale.
+    px: (f64, f64),
+    scale: f64,
+    cell: (usize, usize),
+    pad: (f64, f64),
+    // view state
+    offset: usize,
+    sel: Option<Selection>,
+    anchor: Option<Pos>,
+    scroll_acc: f64,
+    mouse_btn: Option<u8>,
+    last_draw: std::time::Instant,
+    draw_pending: bool,
+    /// Lines per tick while dragging past the top (+) or bottom (-) edge; 0 = off.
+    autoscroll: i64,
+    autoscroll_pending: bool,
+    drag_col: usize,
+    // IME
+    marked: String,
+    preedit: Vec<Cell>,
+    /// Frames actually rendered (developer diagnostics).
+    frames: u64,
+    /// Drawable pool currently shrunk because the window is hidden.
+    shrunk: bool,
+}
+
+thread_local! {
+    static WINS: RefCell<HashMap<u64, Win>> = RefCell::new(HashMap::new());
+    static GPU: RefCell<Option<Gpu>> = const { RefCell::new(None) };
+    static NEXT_ID: StdCell<u64> = const { StdCell::new(1) };
+}
+
+fn with_win<R>(id: u64, f: impl FnOnce(&mut Win) -> R) -> Option<R> {
+    WINS.with(|w| w.try_borrow_mut().ok().and_then(|mut m| m.get_mut(&id).map(f)))
+}
+
+fn with_gpu<R>(f: impl FnOnce(&mut Gpu) -> R) -> Option<R> {
+    GPU.with(|g| g.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+/// Id of the window whose content view is a TermView.
+fn win_id_of(window: &NSWindow) -> Option<u64> {
+    let v = window.contentView()?;
+    v.downcast_ref::<TermView>().map(|t| t.ivars().id.get())
+}
+
+/// The terminal window actions should apply to: key, else main, else any.
+fn reference_window(app: &NSApplication) -> Option<Retained<NSWindow>> {
+    app.keyWindow().filter(|w| win_id_of(w).is_some())
+        .or_else(|| app.mainWindow().filter(|w| win_id_of(w).is_some()))
+        .or_else(|| app.windows().iter().find(|w| win_id_of(w).is_some()))
+}
+
+/// Context handed to a PTY read source; freed by its cancel handler.
+struct SrcCtx { id: u64, fd: i32 }
+
+// ---- libdispatch (raw FFI; avoids blocks) ----
+unsafe extern "C" {
+    static _dispatch_source_type_read: c_void;
+    static _dispatch_main_q: c_void;
+    fn dispatch_source_create(ty: *const c_void, handle: usize, mask: usize, queue: *const c_void) -> *mut c_void;
+    fn dispatch_source_set_event_handler_f(src: *mut c_void, handler: extern "C" fn(*mut c_void));
+    fn dispatch_source_set_cancel_handler_f(src: *mut c_void, handler: extern "C" fn(*mut c_void));
+    fn dispatch_source_cancel(src: *mut c_void);
+    fn dispatch_set_context(obj: *mut c_void, ctx: *mut c_void);
+    fn dispatch_resume(obj: *mut c_void);
+    fn dispatch_release(obj: *mut c_void);
+    fn dispatch_time(when: u64, delta: i64) -> u64;
+    fn dispatch_after_f(when: u64, queue: *const c_void, ctx: *mut c_void, work: extern "C" fn(*mut c_void));
+    fn dispatch_async_f(queue: *const c_void, ctx: *mut c_void, work: extern "C" fn(*mut c_void));
+}
+
+extern "C" fn on_pty_readable(ctx: *mut c_void) {
+    let id = unsafe { (*(ctx as *const SrcCtx)).id };
+    let mut buf = [0u8; 64 * 1024];
+    let dead = with_win(id, |st| {
+        let mut dead = false;
+        let before = st.term.scrolled_total;
+        // Bounded per wakeup so input/resize events stay responsive under `yes`.
+        for _ in 0..4 {
+            match st.pty.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => st.parser.advance(&mut st.term, &buf[..n]),
+                Err(_) => { dead = true; break; }
+            }
+        }
+        if !st.term.reply.is_empty() {
+            let r = std::mem::take(&mut st.term.reply);
+            let _ = st.pty.write_all(&r);
+        }
+        if st.offset > 0 {
+            // Keep the scrolled-back view anchored to the same content.
+            let delta = (st.term.scrolled_total - before) as usize;
+            st.offset = (st.offset + delta).min(st.term.scrollback.len());
+            st.term.mark_all_dirty();
+        }
+        if dead { Some(st.window.clone()) } else { st.request_redraw(); None }
+    });
+    // The shell exited: close just this window/tab (outside the borrow; close calls back into us).
+    if let Some(Some(window)) = dead { window.close(); }
+}
+
+/// Source cancel handler: the only place the PTY fd is closed once a source owns it.
+extern "C" fn on_pty_cancel(ctx: *mut c_void) {
+    let b = unsafe { Box::from_raw(ctx as *mut SrcCtx) };
+    unsafe { libc::close(b.fd) };
+}
+
+extern "C" fn on_autoscroll_tick(ctx: *mut c_void) {
+    with_win(ctx as u64, |st| { st.autoscroll_pending = false; st.autoscroll_tick(); });
+}
+
+extern "C" fn on_deferred_draw(ctx: *mut c_void) {
+    with_win(ctx as u64, |st| { st.draw_pending = false; st.redraw(); });
+}
+
+/// Runs after windowWillClose returns, so the Win is never dropped inside its own delegate call.
+extern "C" fn on_remove_win(ctx: *mut c_void) {
+    let w = WINS.with(|m| m.borrow_mut().remove(&(ctx as u64)));
+    drop(w);
+}
+
+fn is_ctl_only(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| (c as u32) < 0x20 || c as u32 == 0x7f)
+}
+
+/// Map AppKit's private-use function-key characters to terminal sequences.
+fn special_key(c: char, app_cursor: bool, shift: bool) -> Option<&'static [u8]> {
+    let cur = |n: u8| -> &'static [u8] {
+        match (n, app_cursor) {
+            (b'A', false) => b"\x1b[A", (b'B', false) => b"\x1b[B", (b'C', false) => b"\x1b[C", (b'D', false) => b"\x1b[D",
+            (b'A', true) => b"\x1bOA", (b'B', true) => b"\x1bOB", (b'C', true) => b"\x1bOC", _ => b"\x1bOD",
+        }
+    };
+    Some(match c {
+        '\u{F700}' => cur(b'A'), '\u{F701}' => cur(b'B'), '\u{F703}' => cur(b'C'), '\u{F702}' => cur(b'D'),
+        '\u{F728}' => b"\x1b[3~", '\u{F729}' => b"\x1b[H", '\u{F72B}' => b"\x1b[F",
+        '\u{F72C}' => b"\x1b[5~", '\u{F72D}' => b"\x1b[6~",
+        '\u{F704}' => b"\x1bOP", '\u{F705}' => b"\x1bOQ", '\u{F706}' => b"\x1bOR", '\u{F707}' => b"\x1bOS",
+        '\u{F708}' => b"\x1b[15~", '\u{F709}' => b"\x1b[17~", '\u{F70A}' => b"\x1b[18~", '\u{F70B}' => b"\x1b[19~",
+        '\u{F70C}' => b"\x1b[20~", '\u{F70D}' => b"\x1b[21~", '\u{F70E}' => b"\x1b[23~", '\u{F70F}' => b"\x1b[24~",
+        '\u{19}' if shift => b"\x1b[Z",
+        _ => return None,
+    })
+}
+
+impl Win {
+    /// Redraw now, or coalesce into one deferred frame if we drew very recently.
+    fn request_redraw(&mut self) {
+        let since = self.last_draw.elapsed();
+        if since >= MIN_FRAME { self.redraw(); return; }
+        if self.draw_pending { return; }
+        self.draw_pending = true;
+        let wait = (MIN_FRAME - since).as_nanos() as i64;
+        unsafe { dispatch_after_f(dispatch_time(0, wait), &_dispatch_main_q, self.id as *mut c_void, on_deferred_draw); }
+    }
+
+    fn redraw(&mut self) { self.redraw_inner(false); }
+
+    fn redraw_inner(&mut self, force: bool) {
+        self.last_draw = std::time::Instant::now();
+        if self.term.title_dirty {
+            self.term.title_dirty = false;
+            if let Some(t) = &self.term.title { self.window.setTitle(&NSString::from_str(t)); }
+        }
+        // A hidden tab or minimized window isn't drawn: nothing would show it, and the rows stay
+        // dirty so the next visible frame catches up. (Output keeps being parsed.)
+        if !force && !self.window.occlusionState().contains(NSWindowOcclusionState::Visible) {
+            // A hidden tab shouldn't pin two full-size screen buffers: shrink its drawable pool to
+            // 1x1 (acquiring one drawable makes the layer reallocate). The next visible frame
+            // restores the size and redraws everything.
+            if !self.shrunk && self.frames > 0 {
+                self.shrunk = true;
+                self.rend.layer.setDrawableSize(NSSize::new(1.0, 1.0));
+                drop(self.rend.layer.nextDrawable());
+            }
+            return;
+        }
+        if self.shrunk {
+            self.shrunk = false;
+            self.rend.layer.setDrawableSize(NSSize::new(self.px.0, self.px.1));
+        }
+        self.offset = self.offset.min(self.term.scrollback.len());
+        // Render needs &mut Term and the other fields at once; split the borrow.
+        let vp = ViewParams {
+            offset: self.offset,
+            sel: self.sel.as_ref().map(|s| sel_range(&self.term, s)),
+            preedit: &self.preedit,
+        };
+        self.frames += 1;
+        let (rend, term, px, scale) = (&mut self.rend, &mut self.term, self.px, self.scale);
+        with_gpu(|g| g.render(rend, term, px, scale, &vp));
+    }
+
+    fn sel_range(&self, s: &Selection) -> (Pos, Pos) { sel_range(&self.term, s) }
+
+    fn resize(&mut self, w: f64, h: f64, scale: f64) {
+        if scale != self.scale { self.term.mark_all_dirty(); }
+        self.scale = scale;
+        self.cell = with_gpu(|g| g.cell_px(scale)).unwrap_or(self.cell);
+        self.pad = pad_px(scale);
+        self.rend.layer.setContentsScale(scale);
+        self.px = ((w * scale).max(1.0).round(), (h * scale).max(1.0).round());
+        if !self.shrunk { self.rend.layer.setDrawableSize(NSSize::new(self.px.0, self.px.1)); }
+        let (cw, ch) = self.cell;
+        let pad = self.pad;
+        let cols = (((self.px.0 - 2.0 * pad.0).max(0.0) as usize) / cw).max(2);
+        let rows = (((self.px.1 - 2.0 * pad.1).max(0.0) as usize) / ch).max(1);
+        if cols != self.term.cols || rows != self.term.rows {
+            self.term.resize(cols, rows);
+            self.pty.resize(cols as u16, rows as u16);
+            self.sel = None;
+        }
+        self.term.mark_all_dirty();
+        self.redraw();
+    }
+
+    fn dirty_redraw(&mut self) { self.term.mark_all_dirty(); self.redraw(); }
+
+    /// Send user input to the shell: snaps the view to the live screen and drops the selection.
+    fn send_input(&mut self, bytes: &[u8]) {
+        let _ = self.pty.write_all(bytes);
+        if self.offset != 0 || self.sel.is_some() {
+            self.offset = 0;
+            self.sel = None;
+            self.dirty_redraw();
+        }
+    }
+
+    // ---- coordinates ----
+    /// Cell under a view-space point (points, y measured from the top).
+    fn cell_at(&self, x: f64, y_top: f64) -> (usize, usize) {
+        let (cw, ch) = self.cell;
+        let pad = self.pad;
+        let col = ((x * self.scale - pad.0) / cw as f64).floor().max(0.0) as usize;
+        let row = ((y_top * self.scale - pad.1) / ch as f64).floor().max(0.0) as usize;
+        (row.min(self.term.rows - 1), col.min(self.term.cols - 1))
+    }
+
+    fn row_id(&self, row: usize) -> u64 { self.term.scrolled_total + row as u64 - self.offset as u64 }
+
+    /// Rect of a cell in view points: (x, y_from_top, w, h).
+    fn cell_rect(&self, row: usize, col: usize) -> (f64, f64, f64, f64) {
+        let (cw, ch) = self.cell;
+        let pad = self.pad;
+        let s = self.scale;
+        ((pad.0 + col as f64 * cw as f64) / s, (pad.1 + row as f64 * ch as f64) / s, cw as f64 / s, ch as f64 / s)
+    }
+
+    // ---- mouse ----
+    fn reporting(&self, mods: NSEventModifierFlags) -> bool {
+        self.term.mouse != MouseMode::Off && !mods.contains(NSEventModifierFlags::Shift)
+    }
+
+    fn report(&mut self, btn: u8, release: bool, motion: bool, mods: NSEventModifierFlags, row: usize, col: usize) {
+        let mut b = btn;
+        if mods.contains(NSEventModifierFlags::Option) { b |= 8; }
+        if mods.contains(NSEventModifierFlags::Control) { b |= 16; }
+        if motion { b |= 32; }
+        let msg: Vec<u8> = if self.term.mouse_sgr {
+            format!("\x1b[<{};{};{}{}", b, col + 1, row + 1, if release { 'm' } else { 'M' }).into_bytes()
+        } else {
+            if col > 222 || row > 222 { return; }
+            let b = if release { (b & !3) | 3 } else { b };
+            vec![0x1b, b'[', b'M', 32 + b, 33 + col as u8, 33 + row as u8]
+        };
+        let _ = self.pty.write_all(&msg);
+    }
+
+    fn mouse_down(&mut self, btn: u8, row: usize, col: usize, mods: NSEventModifierFlags, clicks: isize) {
+        if self.reporting(mods) {
+            self.mouse_btn = Some(btn);
+            self.report(btn, false, false, mods, row, col);
+            return;
+        }
+        if btn != 0 { return; }
+        let pos = (self.row_id(row), col);
+        self.anchor = Some(pos);
+        self.sel = match clicks {
+            1 => None,
+            2 => Some(Selection { anchor: pos, head: pos, mode: 2 }),
+            _ => Some(Selection { anchor: pos, head: pos, mode: 3 }),
+        };
+        self.dirty_redraw();
+    }
+
+    /// `over` = how far (points) the pointer is past the text area: >0 above the top, <0 below the bottom.
+    fn mouse_drag(&mut self, row: usize, col: usize, mods: NSEventModifierFlags, over: f64) {
+        if let Some(btn) = self.mouse_btn {
+            if matches!(self.term.mouse, MouseMode::Drag | MouseMode::Motion) {
+                self.report(btn, false, true, mods, row, col);
+            }
+            return;
+        }
+        if self.anchor.is_none() { return; }
+        self.update_head(row, col);
+        self.drag_col = col;
+        let line_pt = self.cell.1 as f64 / self.scale;
+        // Speed grows with distance: 1 line/tick at the edge, up to 6 far away.
+        let speed = if over == 0.0 { 0 } else { (1 + (over.abs() / line_pt) as i64).min(6) };
+        self.autoscroll = if over > 0.0 { speed } else { -speed };
+        self.schedule_autoscroll();
+    }
+
+    fn update_head(&mut self, row: usize, col: usize) {
+        let Some(anchor) = self.anchor else { return };
+        let head = (self.row_id(row), col);
+        let mode = self.sel.map_or(1, |s| s.mode);
+        let new = if mode == 1 && head == anchor { None } else { Some(Selection { anchor, head, mode }) };
+        if new.map(|s| (s.head, s.mode)) != self.sel.map(|s| (s.head, s.mode)) {
+            self.sel = new;
+            self.dirty_redraw();
+        }
+    }
+
+    fn schedule_autoscroll(&mut self) {
+        if self.autoscroll == 0 || self.autoscroll_pending { return; }
+        self.autoscroll_pending = true;
+        unsafe {
+            let when = dispatch_time(0, AUTOSCROLL_TICK_MS * 1_000_000);
+            dispatch_after_f(when, &_dispatch_main_q, self.id as *mut c_void, on_autoscroll_tick);
+        }
+    }
+
+    fn autoscroll_tick(&mut self) {
+        if self.autoscroll == 0 || self.anchor.is_none() { self.autoscroll = 0; return; }
+        let n = self.autoscroll;
+        let sb = self.term.scrollback.len();
+        self.offset = if n > 0 { (self.offset + n as usize).min(sb) } else { self.offset.saturating_sub((-n) as usize) };
+        // Selection head follows the edge row the pointer is past.
+        let edge = if n > 0 { 0 } else { self.term.rows - 1 };
+        self.update_head(edge, self.drag_col);
+        self.dirty_redraw();
+        self.schedule_autoscroll();
+    }
+
+    fn mouse_up(&mut self, row: usize, col: usize, mods: NSEventModifierFlags) {
+        if let Some(btn) = self.mouse_btn.take() {
+            self.report(btn, true, false, mods, row, col);
+        }
+        self.anchor = None;
+        self.autoscroll = 0;
+    }
+
+    fn scroll(&mut self, dy_pt: f64, row: usize, col: usize, mods: NSEventModifierFlags) {
+        self.scroll_acc += dy_pt;
+        let line_pt = self.cell.1 as f64 / self.scale;
+        let n = (self.scroll_acc / line_pt) as i64;
+        if n == 0 { return; }
+        self.scroll_acc -= n as f64 * line_pt;
+        if self.reporting(mods) {
+            for _ in 0..n.unsigned_abs().min(20) { self.report(if n > 0 { 64 } else { 65 }, false, false, mods, row, col); }
+        } else if self.term.on_alt {
+            // Alternate screen without mouse mode (less, man): wheel acts as arrow keys.
+            let up: &[u8] = if self.term.app_cursor { b"\x1bOA" } else { b"\x1b[A" };
+            let dn: &[u8] = if self.term.app_cursor { b"\x1bOB" } else { b"\x1b[B" };
+            for _ in 0..n.unsigned_abs().min(20) { let _ = self.pty.write_all(if n > 0 { up } else { dn }); }
+        } else {
+            let sb = self.term.scrollback.len();
+            self.offset = if n > 0 { (self.offset + n as usize).min(sb) } else { self.offset.saturating_sub((-n) as usize) };
+            self.dirty_redraw();
+        }
+    }
+
+    // ---- clipboard / selection ----
+    fn selected_text(&self) -> Option<String> {
+        let (s, e) = self.sel_range(self.sel.as_ref()?);
+        Some(self.term.text_range(s, e))
+    }
+
+    fn paste(&mut self, text: &str) {
+        // Strip ESC so pasted text can't close bracketed-paste early or inject sequences.
+        let clean: String = text.chars().filter(|&c| c != '\x1b').collect();
+        let mut out = Vec::with_capacity(clean.len() + 12);
+        if self.term.bracketed_paste {
+            out.extend_from_slice(b"\x1b[200~");
+            out.extend_from_slice(clean.as_bytes());
+            out.extend_from_slice(b"\x1b[201~");
+        } else {
+            out.extend_from_slice(clean.replace("\r\n", "\r").replace('\n', "\r").as_bytes());
+        }
+        self.send_input(&out);
+    }
+
+    // ---- IME ----
+    fn set_marked(&mut self, text: &str) {
+        self.marked = text.to_string();
+        self.preedit = if text.is_empty() { Vec::new() } else { self.term.make_cells(text, UNDERLINE) };
+        self.dirty_redraw();
+    }
+
+    fn commit(&mut self, text: &str) {
+        self.marked.clear();
+        self.preedit.clear();
+        self.send_input(text.as_bytes());
+        self.dirty_redraw();
+    }
+}
+
+impl Drop for Win {
+    fn drop(&mut self) {
+        // The cancel handler closes the fd (never close it under a live source); the child gets
+        // SIGHUP from Pty::drop and is reaped automatically (SIGCHLD is ignored process-wide).
+        self.pty.release_fd();
+        unsafe { dispatch_source_cancel(self.src); dispatch_release(self.src); }
+    }
+}
+
+fn sel_range(term: &Term, s: &Selection) -> (Pos, Pos) {
+    let ord = |a: Pos, b: Pos| if a <= b { (a, b) } else { (b, a) };
+    match s.mode {
+        1 => ord(s.anchor, s.head),
+        2 => {
+            let w = |p: Pos| { let (a, b) = term.word_bounds(p.0, p.1); ((p.0, a), (p.0, b)) };
+            let (a0, a1) = w(s.anchor);
+            let (h0, h1) = w(s.head);
+            (a0.min(h0), a1.max(h1))
+        }
+        _ => {
+            let (lo, hi) = ord(s.anchor, s.head);
+            ((lo.0, 0), (hi.0, term.cols - 1))
+        }
+    }
+}
+
+struct ViewIvars { id: StdCell<u64> }
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MTermView"]
+    #[ivars = ViewIvars]
+    struct TermView;
+
+    impl TermView {
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool { true }
+
+        #[unsafe(method(wantsLayer))]
+        fn wants_layer(&self) -> bool { true }
+
+        #[unsafe(method(makeBackingLayer))]
+        fn make_backing_layer(&self) -> *mut AnyObject {
+            let l = CAMetalLayer::new();
+            Retained::into_raw(l).cast()
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, size: NSSize) {
+            let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
+            let scale = self.window().map(|w| w.backingScaleFactor()).unwrap_or(2.0);
+            self.with(|st| st.resize(size.width, size.height, scale));
+        }
+
+        #[unsafe(method(viewDidChangeBackingProperties))]
+        fn backing_changed(&self) {
+            let b = self.bounds();
+            let scale = self.window().map(|w| w.backingScaleFactor()).unwrap_or(2.0);
+            self.with(|st| st.resize(b.size.width, b.size.height, scale));
+        }
+
+        // ---- keyboard ----
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            let mods = event.modifierFlags();
+            if mods.contains(NSEventModifierFlags::Command) { return; } // menu shortcuts only
+            let composing = self.with(|st| !st.marked.is_empty()).unwrap_or(false);
+            if !composing && self.handle_direct_key(event, mods) { return; }
+            // Everything else goes through the input method (IME, dead keys, plain text).
+            let events = NSArray::from_slice(&[event]);
+            self.interpretKeyEvents(&events);
+        }
+
+        /// The tab bar's "+" button and AppKit's "New Tab" route here through the responder chain.
+        #[unsafe(method(newWindowForTab:))]
+        fn new_window_for_tab(&self, _sender: Option<&AnyObject>) { open_window(self.mtm(), Open::Tab); }
+
+        #[unsafe(method(copy:))]
+        fn copy(&self, _sender: Option<&AnyObject>) {
+            if let Some(Some(text)) = self.with(|st| st.selected_text()) {
+                let pb = NSPasteboard::generalPasteboard();
+                pb.clearContents();
+                unsafe { pb.setString_forType(&NSString::from_str(&text), NSPasteboardTypeString) };
+            }
+        }
+
+        #[unsafe(method(paste:))]
+        fn paste(&self, _sender: Option<&AnyObject>) {
+            let pb = NSPasteboard::generalPasteboard();
+            if let Some(s) = unsafe { pb.stringForType(NSPasteboardTypeString) } {
+                let text = s.to_string();
+                self.with(|st| st.paste(&text));
+            }
+        }
+
+        // ---- mouse ----
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, e: &NSEvent) { self.mouse(e, 0, 0); }
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, e: &NSEvent) { self.mouse(e, 2, 0); }
+        #[unsafe(method(otherMouseDown:))]
+        fn other_mouse_down(&self, e: &NSEvent) { self.mouse(e, 1, 0); }
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, e: &NSEvent) { self.mouse(e, 0, 1); }
+        #[unsafe(method(rightMouseDragged:))]
+        fn right_mouse_dragged(&self, e: &NSEvent) { self.mouse(e, 2, 1); }
+        #[unsafe(method(otherMouseDragged:))]
+        fn other_mouse_dragged(&self, e: &NSEvent) { self.mouse(e, 1, 1); }
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, e: &NSEvent) { self.mouse(e, 0, 2); }
+        #[unsafe(method(rightMouseUp:))]
+        fn right_mouse_up(&self, e: &NSEvent) { self.mouse(e, 2, 2); }
+        #[unsafe(method(otherMouseUp:))]
+        fn other_mouse_up(&self, e: &NSEvent) { self.mouse(e, 1, 2); }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, e: &NSEvent) {
+            let (row, col) = self.cell_of(e);
+            let mods = e.modifierFlags();
+            let precise = e.hasPreciseScrollingDeltas();
+            let dy = e.scrollingDeltaY();
+            self.with(|st| {
+                let line_pt = st.cell.1 as f64 / st.scale;
+                // Wheel mice report whole "lines"; trackpads report points.
+                let pts = if precise { dy } else { dy * line_pt * 3.0 };
+                st.scroll(pts, row, col, mods);
+            });
+        }
+    }
+
+    unsafe impl NSTextInputClient for TermView {
+        #[unsafe(method(insertText:replacementRange:))]
+        fn insert_text(&self, string: &AnyObject, _range: NSRange) {
+            let text = text_of(string);
+            self.with(|st| st.commit(&text));
+        }
+
+        #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
+        fn set_marked_text(&self, string: &AnyObject, _sel: NSRange, _repl: NSRange) {
+            let text = text_of(string);
+            self.with(|st| st.set_marked(&text));
+        }
+
+        #[unsafe(method(unmarkText))]
+        fn unmark_text(&self) {
+            self.with(|st| { let t = std::mem::take(&mut st.marked); st.commit(&t) });
+        }
+
+        #[unsafe(method(hasMarkedText))]
+        fn has_marked_text(&self) -> bool { self.with(|st| !st.marked.is_empty()).unwrap_or(false) }
+
+        #[unsafe(method(markedRange))]
+        fn marked_range(&self) -> NSRange {
+            let n = self.with(|st| st.marked.encode_utf16().count()).unwrap_or(0);
+            if n == 0 { NSRange { location: NOT_FOUND, length: 0 } } else { NSRange { location: 0, length: n } }
+        }
+
+        #[unsafe(method(selectedRange))]
+        fn selected_range(&self) -> NSRange { NSRange { location: NOT_FOUND, length: 0 } }
+
+        #[unsafe(method(attributedSubstringForProposedRange:actualRange:))]
+        fn attributed_substring(&self, _r: NSRange, _actual: *mut NSRange) -> *mut AnyObject { std::ptr::null_mut() }
+
+        #[unsafe(method(validAttributesForMarkedText))]
+        fn valid_attributes(&self) -> *mut AnyObject {
+            let a: Retained<NSArray<NSString>> = NSArray::new();
+            Retained::autorelease_return(a).cast()
+        }
+
+        #[unsafe(method(firstRectForCharacterRange:actualRange:))]
+        fn first_rect(&self, _r: NSRange, _actual: *mut NSRange) -> NSRect {
+            // Anchor the candidate window under the cursor cell.
+            let h = self.bounds().size.height;
+            let (x, y_top, w, ch) = self.with(|st| st.cell_rect(st.term.cur_row, st.term.cur_col)).unwrap_or((0.0, 0.0, 8.0, 16.0));
+            let r = self.convertRect_toView(NSRect::new(NSPoint::new(x, h - y_top - ch), NSSize::new(w, ch)), None);
+            match self.window() { Some(win) => win.convertRectToScreen(r), None => r }
+        }
+
+        #[unsafe(method(characterIndexForPoint:))]
+        fn character_index(&self, _p: NSPoint) -> usize { NOT_FOUND }
+
+        #[unsafe(method(doCommandBySelector:))]
+        fn do_command(&self, _s: Sel) {} // special keys are handled before the IME
+    }
+);
+
+fn text_of(obj: &AnyObject) -> String {
+    if let Some(a) = obj.downcast_ref::<NSAttributedString>() { a.string().to_string() }
+    else if let Some(s) = obj.downcast_ref::<NSString>() { s.to_string() }
+    else { String::new() }
+}
+
+impl TermView {
+    fn with<R>(&self, f: impl FnOnce(&mut Win) -> R) -> Option<R> { with_win(self.ivars().id.get(), f) }
+
+    /// Cell under the mouse event.
+    fn cell_of(&self, e: &NSEvent) -> (usize, usize) {
+        let p = self.convertPoint_fromView(e.locationInWindow(), None);
+        let h = self.bounds().size.height;
+        self.with(|st| st.cell_at(p.x, h - p.y)).unwrap_or((0, 0))
+    }
+
+    /// kind: 0 = down, 1 = drag, 2 = up
+    fn mouse(&self, e: &NSEvent, btn: u8, kind: u8) {
+        let (row, col) = self.cell_of(e);
+        let mods = e.modifierFlags();
+        let clicks = e.clickCount();
+        let p = self.convertPoint_fromView(e.locationInWindow(), None);
+        let h = self.bounds().size.height;
+        self.with(|st| match kind {
+            0 => st.mouse_down(btn, row, col, mods, clicks),
+            1 => {
+                // Distance past the text area, in points (>0 above, <0 below).
+                let pad_y = st.pad.1;
+                let (top, bottom) = (pad_y / st.scale, h - pad_y / st.scale);
+                let y_top = h - p.y;
+                let over = if y_top < top { top - y_top } else if y_top > bottom { bottom - y_top } else { 0.0 };
+                st.mouse_drag(row, col, mods, over)
+            }
+            _ => st.mouse_up(row, col, mods),
+        });
+    }
+
+    /// Keys that bypass the IME: control chars, function/arrow keys, Ctrl and Option(Meta) combos.
+    fn handle_direct_key(&self, event: &NSEvent, mods: NSEventModifierFlags) -> bool {
+        let Some(chars) = event.characters() else { return false };
+        let s = chars.to_string();
+        let Some(first) = s.chars().next() else { return false };
+        let shift = mods.contains(NSEventModifierFlags::Shift);
+        let opt = mods.contains(NSEventModifierFlags::Option);
+        self.with(|st| {
+            let app = st.term.app_cursor;
+            if opt && OPTION_AS_META && !mods.contains(NSEventModifierFlags::Control) {
+                let base = event.charactersIgnoringModifiers().map(|c| c.to_string()).unwrap_or_default();
+                let seq: Vec<u8> = match base.chars().next() {
+                    Some('\u{F702}') => b"\x1bb".to_vec(),
+                    Some('\u{F703}') => b"\x1bf".to_vec(),
+                    Some('\u{F700}') => b"\x1b[1;3A".to_vec(),
+                    Some('\u{F701}') => b"\x1b[1;3B".to_vec(),
+                    Some(c) if !('\u{F700}'..='\u{F8FF}').contains(&c) => {
+                        let mut v = vec![0x1b];
+                        v.extend_from_slice(base.as_bytes());
+                        v
+                    }
+                    _ => return false,
+                };
+                st.send_input(&seq);
+                return true;
+            }
+            if let Some(seq) = special_key(first, app, shift) { st.send_input(seq); return true; }
+            if ('\u{F700}'..='\u{F8FF}').contains(&first) { return true; } // unmapped function key: swallow
+            if is_ctl_only(&s) { st.send_input(s.as_bytes()); return true; }
+            false
+        })
+        .unwrap_or(false)
+    }
+}
+
+define_class!(
+    /// Per-window delegate: cleans up when the window closes and repaints when a hidden tab or
+    /// minimized window becomes visible again.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MTermWinDelegate"]
+    #[ivars = StdCell<u64>]
+    struct WinDelegate;
+
+    unsafe impl NSObjectProtocol for WinDelegate {}
+
+    unsafe impl NSWindowDelegate for WinDelegate {
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _n: &NSNotification) {
+            // Drop the Win after this call returns (the delegate is part of it).
+            unsafe { dispatch_async_f(&_dispatch_main_q, self.ivars().get() as *mut c_void, on_remove_win); }
+        }
+
+        #[unsafe(method(windowDidChangeOcclusionState:))]
+        fn window_occlusion_changed(&self, _n: &NSNotification) {
+            with_win(self.ivars().get(), |w| w.redraw());
+        }
+    }
+);
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MTermAppDelegate"]
+    struct AppDelegate;
+
+    unsafe impl NSObjectProtocol for AppDelegate {}
+
+    unsafe impl NSApplicationDelegate for AppDelegate {
+        #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
+        fn should_terminate_after_last_window(&self, _app: &NSApplication) -> bool { true }
+    }
+
+    impl AppDelegate {
+        #[unsafe(method(newWindow:))]
+        fn new_window(&self, _sender: Option<&AnyObject>) { open_window(self.mtm(), Open::Window); }
+
+        #[unsafe(method(newTab:))]
+        fn new_tab(&self, _sender: Option<&AnyObject>) { open_window(self.mtm(), Open::Tab); }
+
+        /// Cmd+1..9: the menu item's tag is the tab number.
+        #[unsafe(method(selectTab:))]
+        fn select_tab(&self, sender: &NSMenuItem) {
+            let app = NSApplication::sharedApplication(self.mtm());
+            let Some(group) = reference_window(&app).and_then(|w| w.tabGroup()) else { return };
+            let wins = group.windows();
+            let i = (sender.tag() - 1).max(0) as usize;
+            if i < wins.count() { group.setSelectedWindow(Some(&wins.objectAtIndex(i))); }
+        }
+    }
+);
+
+fn menu_item(mtm: MainThreadMarker, title: &str, action: Sel, key: &str) -> Retained<NSMenuItem> {
+    unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(), &NSString::from_str(title), Some(action), &NSString::from_str(key),
+        )
+    }
+}
+
+fn build_menu(mtm: MainThreadMarker, app: &NSApplication, delegate: &AppDelegate) {
+    let menubar = NSMenu::new(mtm);
+    let add = |title: &str, items: &[Retained<NSMenuItem>]| -> Retained<NSMenu> {
+        let top = NSMenuItem::new(mtm);
+        let m = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(title));
+        for i in items { m.addItem(i); }
+        top.setSubmenu(Some(&m));
+        menubar.addItem(&top);
+        m
+    };
+    // Items with an explicit target work with or without a window; the rest go through the
+    // responder chain to the key window.
+    let targeted = |title: &str, action: Sel, key: &str| {
+        let i = menu_item(mtm, title, action, key);
+        unsafe { i.setTarget(Some(delegate)) };
+        i
+    };
+    add("mterm", &[menu_item(mtm, "Quit mterm", sel!(terminate:), "q")]);
+    add("Shell", &[
+        targeted("New Window", sel!(newWindow:), "n"),
+        targeted("New Tab", sel!(newTab:), "t"),
+        menu_item(mtm, "Close", sel!(performClose:), "w"),
+    ]);
+    add("Edit", &[
+        menu_item(mtm, "Copy", sel!(copy:), "c"),
+        menu_item(mtm, "Paste", sel!(paste:), "v"),
+    ]);
+    let tabs: Vec<_> = (1..=9).map(|n| {
+        let i = targeted(&format!("Tab {n}"), sel!(selectTab:), &n.to_string());
+        i.setTag(n);
+        i
+    }).collect();
+    let window_menu = add("Window", &[
+        menu_item(mtm, "Minimize", sel!(performMiniaturize:), "m"),
+        menu_item(mtm, "Zoom", sel!(performZoom:), ""),
+    ]);
+    for t in &tabs { window_menu.addItem(t); }
+    // AppKit adds Show Tab Bar / Merge All Windows / Move Tab to New Window itself.
+    app.setWindowsMenu(Some(&window_menu));
+    app.setMainMenu(Some(&menubar));
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Open { Window, Tab }
+
+/// Create a terminal window (or a tab in the key window) with its own shell. Every window,
+/// including the first, goes through here.
+fn open_window(mtm: MainThreadMarker, mode: Open) {
+    let app = NSApplication::sharedApplication(mtm);
+    // The window to inherit size/cwd from and to attach a tab to: the key window, else the main
+    // window, else any terminal window (e.g. New Tab from the Dock while another app is frontmost).
+    let key = reference_window(&app);
+    // A new shell starts where the current one is.
+    let cwd = key.as_ref().and_then(|w| win_id_of(w)).and_then(|id| with_win(id, |w| w.pty.cwd()).flatten());
+
+    let id = NEXT_ID.with(|n| { let v = n.get(); n.set(v + 1); v });
+    let scale = key.as_ref().map(|w| w.backingScaleFactor())
+        .or_else(|| NSScreen::mainScreen(mtm).map(|s| s.backingScaleFactor()))
+        .unwrap_or(2.0);
+    let Some((cw, ch)) = with_gpu(|g| g.cell_px(scale)) else { return };
+    let pad = pad_px(scale);
+    // Same size as the current window; otherwise an 80x24 grid using the real font metrics.
+    let (w, h) = match key.as_ref().and_then(|k| k.contentView()) {
+        Some(v) => { let s = v.bounds().size; (s.width, s.height) }
+        None => ((80.0 * cw as f64 + 2.0 * pad.0) / scale, (24.0 * ch as f64 + 2.0 * pad.1) / scale),
+    };
+
+    let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable
+        | NSWindowStyleMask::Miniaturizable | NSWindowStyleMask::Resizable;
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            mtm.alloc(), NSRect::new(NSPoint::new(200.0, 200.0), NSSize::new(w, h)),
+            style, NSBackingStoreType::Buffered, false,
+        )
+    };
+    window.setTitle(ns_string!("mterm"));
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setTabbingIdentifier(ns_string!("mterm"));
+
+    let view: Retained<TermView> = unsafe {
+        let this = mtm.alloc::<TermView>().set_ivars(ViewIvars { id: StdCell::new(id) });
+        msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(w, h))]
+    };
+    view.setWantsLayer(true);
+    window.setContentView(Some(&view));
+    let layer: Retained<CAMetalLayer> = unsafe {
+        let l: Retained<AnyObject> = msg_send![&*view, layer];
+        Retained::cast_unchecked(l)
+    };
+    let Some(rend) = with_gpu(|g| Renderer::new(layer, g)) else { return };
+
+    let (cols, rows) = ((((w * scale - 2.0 * pad.0) as usize) / cw).max(2), (((h * scale - 2.0 * pad.1) as usize) / ch).max(1));
+    let Ok(pty) = Pty::spawn(cols as u16, rows as u16, cwd.as_deref()) else { return };
+    let fd = pty.fd;
+
+    let delegate: Retained<WinDelegate> = unsafe {
+        let this = mtm.alloc::<WinDelegate>().set_ivars(StdCell::new(id));
+        msg_send![super(this), init]
+    };
+    window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+
+    // Read source: wakes this process only when this shell has output.
+    let src = unsafe {
+        let src = dispatch_source_create(&_dispatch_source_type_read, fd as usize, 0, &_dispatch_main_q);
+        dispatch_set_context(src, Box::into_raw(Box::new(SrcCtx { id, fd })).cast());
+        dispatch_source_set_event_handler_f(src, on_pty_readable);
+        dispatch_source_set_cancel_handler_f(src, on_pty_cancel);
+        src
+    };
+
+    WINS.with(|m| m.borrow_mut().insert(id, Win {
+        id, term: Term::new(cols, rows, SCROLLBACK), parser: vte::Parser::new(), pty, rend,
+        window: window.clone(), _delegate: delegate, src,
+        px: (w * scale, h * scale), scale, cell: (cw, ch), pad,
+        offset: 0, sel: None, anchor: None, scroll_acc: 0.0, mouse_btn: None,
+        last_draw: std::time::Instant::now(), draw_pending: false,
+        autoscroll: 0, autoscroll_pending: false, drag_col: 0,
+        marked: String::new(), preedit: Vec::new(), frames: 0, shrunk: false,
+    }));
+    unsafe { dispatch_resume(src) };
+
+    match (mode, key.as_ref()) {
+        (Open::Tab, Some(parent)) => {
+            parent.addTabbedWindow_ordered(&window, NSWindowOrderingMode::Above);
+        }
+        (_, Some(parent)) => {
+            // Offset from the current window so they don't stack exactly.
+            let f = parent.frame();
+            window.setFrameOrigin(NSPoint::new(f.origin.x + 26.0, f.origin.y - 26.0));
+        }
+        _ => window.center(),
+    }
+    window.makeKeyAndOrderFront(None);
+    window.makeFirstResponder(Some(&view));
+    with_win(id, |st| { st.resize(w, h, scale); st.redraw_inner(true); });
+}
+
+// ---- developer test hook: MTERM_TEST_SCRIPT="w,t,t,p,c,p,q" ----
+// w = new window, t = new tab, c = close key window, p = print state to stderr, q = quit.
+thread_local! { static SCRIPT: RefCell<Vec<char>> = const { RefCell::new(Vec::new()) }; }
+
+extern "C" fn run_script_step(_: *mut c_void) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let Some(action) = SCRIPT.with(|s| { let mut s = s.borrow_mut(); if s.is_empty() { None } else { Some(s.remove(0)) } }) else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    match action {
+        'w' => open_window(mtm, Open::Window),
+        't' => open_window(mtm, Open::Tab),
+        'c' => if let Some(w) = app.keyWindow() { w.close(); },
+        'p' => {
+            let (n, frames): (usize, Vec<(u64, u64)>) = WINS.with(|m| {
+                let m = m.borrow();
+                let mut f: Vec<(u64, u64)> = m.values().map(|w| (w.id, w.frames * 100 + (w.shrunk as u64) * 10 + w.window.occlusionState().contains(NSWindowOcclusionState::Visible) as u64)).collect();
+                f.sort();
+                (m.len(), f)
+            });
+            // Tab-group size of each terminal window: three tabs together read [3, 3, 3].
+            let tabs: Vec<usize> = app.windows().iter().filter(|w| win_id_of(w).is_some())
+                .map(|w| w.tabGroup().map(|g| g.windows().count()).unwrap_or(1)).collect();
+            let selected: Vec<u64> = app.windows().iter().filter(|w| win_id_of(w).is_some())
+                .filter_map(|w| w.tabGroup().and_then(|g| g.selectedWindow()).and_then(|s| win_id_of(&s))).collect();
+            eprintln!("STATE selected_tab={selected:?} wins={n} tab_group_sizes={tabs:?} app_windows={} (id, frames*100+shrunk*10+visible)={frames:?}", app.windows().count());
+        }
+        // Real action routes (what the menu and the tab bar's "+" button use):
+        // W = newWindow:, T = newTab: (both targeted at the app delegate), K = newWindowForTab:
+        // through the responder chain (the "+" button), 2 = the "Tab 2" menu item (Cmd+2).
+        'W' | 'T' => if let Some(d) = app.delegate() {
+            let target: &AnyObject = d.as_ref();
+            let sel = if action == 'W' { sel!(newWindow:) } else { sel!(newTab:) };
+            eprintln!("sendAction {:?} handled={}", sel, unsafe { app.sendAction_to_from(sel, Some(target), None) });
+        },
+        'K' => {
+            // Exactly what the tab bar's "+" does, minus needing the app to be frontmost.
+            let view = app.windows().iter().find_map(|w| w.contentView().filter(|v| v.downcast_ref::<TermView>().is_some()));
+            if let Some(v) = view {
+                eprintln!("TermView responds to newWindowForTab: {}", v.respondsToSelector(sel!(newWindowForTab:)));
+                let _: () = unsafe { msg_send![&*v, newWindowForTab: Option::<&AnyObject>::None] };
+            }
+        }
+        'M' => {
+            // click "Tab 2" in the Window menu
+            let menu = app.windowsMenu();
+            let titles: Vec<String> = menu.as_ref().map(|m| (0..m.numberOfItems()).filter_map(|i| m.itemAtIndex(i)).map(|it| it.title().to_string()).collect()).unwrap_or_default();
+            eprintln!("windows menu items: {titles:?}");
+            if let Some(menu) = menu {
+                if let Some(i) = (0..menu.numberOfItems()).find(|&i| menu.itemAtIndex(i).is_some_and(|it| it.title().to_string() == "Tab 2")) {
+                    let it = menu.itemAtIndex(i).unwrap();
+                    eprintln!("Tab 2 item: tag={} enabled={} has_target={} action={:?}", it.tag(), it.isEnabled(), it.target().is_some(), it.action());
+                    menu.performActionForItemAtIndex(i);
+                }
+            }
+        }
+        // x = type `exit` into the key window's shell
+        'x' => if let Some(id) = app.keyWindow().and_then(|w| win_id_of(&w)) { with_win(id, |w| w.send_input(b"exit\r")); },
+        'q' => app.terminate(None),
+        d @ '1'..='9' => {
+            // select tab N in the key window's group
+            if let Some(g) = reference_window(&app).and_then(|w| w.tabGroup()) {
+                let ws = g.windows();
+                let i = d as usize - '1' as usize;
+                if i < ws.count() { g.setSelectedWindow(Some(&ws.objectAtIndex(i))); }
+            }
+        }
+        _ => {}
+    }
+    if SCRIPT.with(|s| !s.borrow().is_empty()) {
+        unsafe { dispatch_after_f(dispatch_time(0, 500_000_000), &_dispatch_main_q, std::ptr::null_mut(), run_script_step); }
+    }
+}
+
+pub fn run() {
+    let mtm = MainThreadMarker::new().expect("main thread");
+    // Children are never waited on individually; let the kernel reap them. (Pty::spawn resets
+    // this to the default in the child so shells and their jobs behave normally.)
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    let delegate: Retained<AppDelegate> = unsafe { msg_send![mtm.alloc::<AppDelegate>(), init] };
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    build_menu(mtm, &app, &delegate);
+
+    GPU.with(|g| *g.borrow_mut() = Some(Gpu::new().expect("no Metal device")));
+    open_window(mtm, Open::Window);
+    if let Ok(script) = std::env::var("MTERM_TEST_SCRIPT") {
+        SCRIPT.with(|s| *s.borrow_mut() = script.split(',').filter_map(|x| x.trim().chars().next()).collect());
+        unsafe { dispatch_after_f(dispatch_time(0, 1_500_000_000), &_dispatch_main_q, std::ptr::null_mut(), run_script_step); }
+    }
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+    app.run();
+}
