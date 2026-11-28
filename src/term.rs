@@ -112,6 +112,9 @@ pub struct Term {
     pub at_prompt: bool,
     /// Stable row id where the current prompt started (mark A).
     prompt_start: u64,
+    /// Stable row ids of every prompt start (mark A), oldest first. Cleared by a reflow, which
+    /// renumbers rows; the shell's redraw then marks the current prompt again.
+    prompts: Vec<u64>,
     /// True once any OSC 133 mark has been seen (the shell has integration).
     pub integrated: bool,
     // combining cluster interning
@@ -137,12 +140,31 @@ impl Term {
             bracketed_paste: false, mouse: MouseMode::Off, mouse_sgr: false,
             autowrap: true, origin: false,
             title: None, title_dirty: false,
-            reply: Vec::new(), at_prompt: false, prompt_start: 0, integrated: false,
+            reply: Vec::new(), at_prompt: false, prompt_start: 0, prompts: Vec::new(), integrated: false,
             pool: Vec::new(), pool_map: HashMap::new(),
             last_printed: None,
         };
         t.reset_tabs();
         t
+    }
+
+    fn record_prompt(&mut self, id: u64) {
+        // A redraw of the same prompt (or a cleared screen) must not leave duplicates or stale ids.
+        while self.prompts.last().is_some_and(|&l| l >= id) { self.prompts.pop(); }
+        self.prompts.push(id);
+        let base = self.scrolled_total - self.scrollback.len() as u64;
+        let keep = self.prompts.partition_point(|&p| p < base);
+        if keep > 0 && keep >= self.prompts.len() / 2 { self.prompts.drain(..keep); }
+    }
+
+    /// Nearest prompt row strictly above (`dir < 0`) or below (`dir > 0`) row id `from`.
+    pub fn prompt_from(&self, from: u64, dir: i32) -> Option<u64> {
+        let base = self.scrolled_total - self.scrollback.len() as u64;
+        if dir < 0 {
+            self.prompts.iter().rev().find(|&&p| p < from && p >= base).copied()
+        } else {
+            self.prompts.iter().find(|&&p| p > from).copied()
+        }
     }
 
     fn reset_tabs(&mut self) {
@@ -285,6 +307,7 @@ impl Term {
     /// Re-wrap scrollback + screen to `new_cols`, keep the cursor on the same character,
     /// and refill the screen from the bottom (pulling history back in when the window grows).
     fn reflow(&mut self, new_cols: usize, new_rows: usize) {
+        if new_cols != self.cols { self.prompts.clear(); }
         let sb = self.scrollback.len();
         // Last screen row that matters: the cursor row or the last row with content.
         let used = (0..self.grid.len()).rev()
@@ -758,8 +781,9 @@ impl Perform for Term {
                 let bot = arg(params, 1, self.rows).min(self.rows) - 1;
                 if top < bot { self.top = top; self.bot = bot; self.goto(0, 0); }
             }
-            's' => self.saved = self.save_cursor(),
-            'u' => self.restore_cursor(self.saved),
+            // Private forms (CSI ? u kitty-keyboard query, CSI ? s XTSAVE) are not save/restore cursor.
+            's' if !private => self.saved = self.save_cursor(),
+            'u' if !private => self.restore_cursor(self.saved),
             'n' => match arg(params, 0, 0) {
                 5 => self.reply.extend_from_slice(b"\x1b[0n"),
                 6 => {
@@ -799,7 +823,11 @@ impl Perform for Term {
             // start, D = command finished.
             self.integrated = true;
             match params.get(1).and_then(|p| p.first()) {
-                Some(b'A') => { self.at_prompt = !self.on_alt; self.prompt_start = self.scrolled_total + self.cur_row as u64; }
+                Some(b'A') => {
+                    self.at_prompt = !self.on_alt;
+                    self.prompt_start = self.scrolled_total + self.cur_row as u64;
+                    if !self.on_alt { self.record_prompt(self.prompt_start); }
+                }
                 Some(b'C' | b'D') => self.at_prompt = false,
                 _ => {}
             }
@@ -826,6 +854,35 @@ mod tests {
             s.extend(t.cluster(c.ext));
             s
         }).collect::<String>().trim_end().to_string()
+    }
+
+    #[test]
+    fn private_csi_u_does_not_restore_cursor() {
+        let mut t = Term::new(80, 24, 100);
+        feed(&mut t, "\x1b[10;5H\x1b[?u\x1b[?s");
+        assert_eq!((t.cur_row, t.cur_col), (9, 4));
+        feed(&mut t, "\x1b[3;3H\x1b[s\x1b[10;10H\x1b[u");
+        assert_eq!((t.cur_row, t.cur_col), (2, 2));
+    }
+
+    #[test]
+    fn prompt_marks_are_recorded_and_navigable() {
+        let mut t = Term::new(20, 4, 100);
+        for i in 0..6 { feed(&mut t, &format!("\x1b]133;A\x07$ cmd{i}\r\nout\r\n")); }
+        // Prompts at rows 0,2,4,... (ids are stable across scrolling).
+        assert_eq!(t.prompts, vec![0, 2, 4, 6, 8, 10]);
+        assert_eq!(t.prompt_from(5, -1), Some(4));
+        assert_eq!(t.prompt_from(4, -1), Some(2));
+        assert_eq!(t.prompt_from(5, 1), Some(6));
+        assert_eq!(t.prompt_from(10, 1), None);
+        assert_eq!(t.prompt_from(0, -1), None);
+        // Re-marking the same row (shell redraw) does not duplicate.
+        feed(&mut t, "\x1b]133;A\x07");
+        let n = t.prompts.len();
+        feed(&mut t, "\x1b]133;A\x07");
+        assert_eq!(t.prompts.len(), n);
+        t.resize(30, 4);
+        assert!(t.prompts.is_empty());
     }
 
     #[test]
@@ -1192,3 +1249,4 @@ mod tests {
         assert_eq!(h[0].1, 12);
     }
 }
+

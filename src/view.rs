@@ -62,6 +62,9 @@ struct Win {
     pad: (f64, f64),
     // view state
     offset: usize,
+    /// `scrolled_total` and `offset` as of the last frame actually drawn. Mouse positions refer to
+    /// what the user saw, so they map through these, not through newer unseen output.
+    drawn: (u64, usize),
     search: Option<Search>,
     sel: Option<Selection>,
     anchor: Option<Pos>,
@@ -247,6 +250,7 @@ impl Win {
             self.rend.layer.setDrawableSize(NSSize::new(self.px.0, self.px.1));
         }
         self.offset = self.offset.min(self.term.scrollback.len());
+        self.drawn = (self.term.scrolled_total, self.offset);
         let bar = self.search_bar();
         let (hits, cur_hit): (&[Hit], _) = match &self.search {
             Some(sr) => (&sr.hits, (!sr.hits.is_empty()).then_some(sr.cur)),
@@ -290,6 +294,23 @@ impl Win {
         }
         self.term.mark_all_dirty();
         self.redraw();
+    }
+
+    // ---- prompt navigation (Cmd+Up / Cmd+Down, needs shell integration marks) ----
+    fn jump_prompt(&mut self, dir: i32) {
+        if self.term.on_alt { return; }
+        let sb = self.term.scrollback.len() as i64;
+        let base = self.term.scrolled_total as i64 - sb;
+        let top_id = (self.term.scrolled_total - self.offset as u64) as u64;
+        match self.term.prompt_from(top_id, dir) {
+            Some(id) => {
+                let line = id as i64 - base;
+                self.offset = (sb - line.clamp(0, sb)) as usize;
+            }
+            None if dir > 0 => self.offset = 0,
+            None => return,
+        }
+        self.dirty_redraw();
     }
 
     // ---- search (Cmd+F) ----
@@ -411,7 +432,10 @@ impl Win {
         (row.min(self.term.rows - 1), col.min(self.term.cols - 1))
     }
 
-    fn row_id(&self, row: usize) -> u64 { self.term.scrolled_total + row as u64 - self.offset as u64 }
+    /// Stable id of the row the user sees at screen row `row` (as of the last drawn frame).
+    fn row_id(&self, row: usize) -> u64 { self.drawn.0 + row as u64 - self.drawn.1 as u64 }
+    /// Same, for the current (possibly not yet drawn) view; used right after we scroll it ourselves.
+    fn row_id_now(&self, row: usize) -> u64 { self.term.scrolled_total + row as u64 - self.offset as u64 }
 
     /// Rect of a cell in view points: (x, y_from_top, w, h).
     fn cell_rect(&self, row: usize, col: usize) -> (f64, f64, f64, f64) {
@@ -467,7 +491,7 @@ impl Win {
             return;
         }
         if self.anchor.is_none() { return; }
-        self.update_head(row, col);
+        self.update_head(self.row_id(row), col);
         self.drag_col = col;
         let line_pt = self.cell.1 as f64 / self.scale;
         // Speed grows with distance: 1 line/tick at the edge, up to 6 far away.
@@ -476,9 +500,9 @@ impl Win {
         self.schedule_autoscroll();
     }
 
-    fn update_head(&mut self, row: usize, col: usize) {
+    fn update_head(&mut self, id: u64, col: usize) {
         let Some(anchor) = self.anchor else { return };
-        let head = (self.row_id(row), col);
+        let head = (id, col);
         let mode = self.sel.map_or(1, |s| s.mode);
         let new = if mode == 1 && head == anchor { None } else { Some(Selection { anchor, head, mode }) };
         if new.map(|s| (s.head, s.mode)) != self.sel.map(|s| (s.head, s.mode)) {
@@ -503,7 +527,7 @@ impl Win {
         self.offset = if n > 0 { (self.offset + n as usize).min(sb) } else { self.offset.saturating_sub((-n) as usize) };
         // Selection head follows the edge row the pointer is past.
         let edge = if n > 0 { 0 } else { self.term.rows - 1 };
-        self.update_head(edge, self.drag_col);
+        self.update_head(self.row_id_now(edge), self.drag_col);
         self.dirty_redraw();
         self.schedule_autoscroll();
     }
@@ -602,6 +626,16 @@ fn sel_range(term: &Term, s: &Selection) -> (Pos, Pos) {
 
 struct ViewIvars { id: StdCell<u64> }
 
+/// Backslash-escape shell metacharacters in a path.
+fn shell_escape(p: &str) -> String {
+    let mut o = String::with_capacity(p.len() + 8);
+    for c in p.chars() {
+        if !(c.is_alphanumeric() || "/._-+,:@%=~".contains(c)) { o.push('\\'); }
+        o.push(c);
+    }
+    o
+}
+
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
@@ -667,6 +701,12 @@ define_class!(
             }
         }
 
+        #[unsafe(method(previousPrompt:))]
+        fn previous_prompt(&self, _sender: Option<&AnyObject>) { self.with(|st| st.jump_prompt(-1)); }
+
+        #[unsafe(method(nextPrompt:))]
+        fn next_prompt(&self, _sender: Option<&AnyObject>) { self.with(|st| st.jump_prompt(1)); }
+
         #[unsafe(method(startSearch:))]
         fn start_search(&self, _sender: Option<&AnyObject>) { self.with(|st| st.start_search()); }
 
@@ -683,6 +723,34 @@ define_class!(
                 let text = s.to_string();
                 self.with(|st| st.paste(&text));
             }
+        }
+
+        // ---- drag & drop: dropped files paste as shell-escaped paths (like iTerm) ----
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, _info: &AnyObject) -> NSDragOperation { NSDragOperation::Copy }
+
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> objc2::runtime::Bool {
+            let pb = info.draggingPasteboard();
+            let mut paths: Vec<String> = Vec::new();
+            if let Some(items) = pb.pasteboardItems() {
+                for item in items.iter() {
+                    if let Some(u) = item.stringForType(unsafe { NSPasteboardTypeFileURL }) {
+                        if let Some(url) = NSURL::URLWithString(&u) {
+                            // Finder may hand over file-reference URLs (/.file/id=...); resolve to a real path.
+                            let url = url.filePathURL().unwrap_or(url);
+                            if let Some(p) = url.path() { paths.push(shell_escape(&p.to_string())); }
+                        }
+                    }
+                }
+            }
+            let text = if !paths.is_empty() {
+                paths.join(" ") + " "
+            } else if let Some(s) = pb.stringForType(unsafe { NSPasteboardTypeString }) {
+                s.to_string()
+            } else { return false.into() };
+            self.with(|st| st.paste(&text));
+            true.into()
         }
 
         // ---- mouse ----
@@ -972,6 +1040,10 @@ fn build_menu(mtm: MainThreadMarker, app: &NSApplication, delegate: &AppDelegate
         menu_item(mtm, "Find Next", sel!(findNext:), "g"),
         menu_item(mtm, "Find Previous", sel!(findPrevious:), "G"),
     ]);
+    add("Navigate", &[
+        menu_item(mtm, "Previous Prompt", sel!(previousPrompt:), "\u{F700}"),
+        menu_item(mtm, "Next Prompt", sel!(nextPrompt:), "\u{F701}"),
+    ]);
     let tabs: Vec<_> = (1..=9).map(|n| {
         let i = targeted(&format!("Tab {n}"), sel!(selectTab:), &n.to_string());
         i.setTag(n);
@@ -1029,6 +1101,7 @@ fn open_window(mtm: MainThreadMarker, mode: Open) {
         msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(w, h))]
     };
     view.setWantsLayer(true);
+    view.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }, unsafe { NSPasteboardTypeString }]));
     window.setContentView(Some(&view));
     let layer: Retained<CAMetalLayer> = unsafe {
         let l: Retained<AnyObject> = msg_send![&*view, layer];
@@ -1059,7 +1132,7 @@ fn open_window(mtm: MainThreadMarker, mode: Open) {
         id, term: Term::new(cols, rows, SCROLLBACK), parser: vte::Parser::new(), pty, rend,
         window: window.clone(), _delegate: delegate, src,
         px: (w * scale, h * scale), scale, cell: (cw, ch), pad,
-        offset: 0, search: None, sel: None, anchor: None, scroll_acc: 0.0, mouse_btn: None,
+        offset: 0, drawn: (0, 0), search: None, sel: None, anchor: None, scroll_acc: 0.0, mouse_btn: None,
         last_draw: std::time::Instant::now(), draw_pending: false,
         autoscroll: 0, autoscroll_pending: false, drag_col: 0,
         marked: String::new(), preedit: Vec::new(), frames: 0, shrunk: false,
