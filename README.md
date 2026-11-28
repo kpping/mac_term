@@ -111,14 +111,19 @@ and energy while it runs, so mTerm and iTerm2 can be compared. Energy needs root
 
 Results on one MacBook Pro (Apple M1 Pro, macOS 27.2.1), single run each, not identical window
 sizes. Tested versions: mTerm 0.2.0 (build 20, commit 90a01ac) and iTerm2 3.7.9. The workload is
-the four flood phases plus idle time, sampled for 40 s (CPU time and memory are summed over the
-terminal's own process; the phase times are wall-clock):
+the four flood phases plus idle time. Energy, CPU, memory and wakeups come from a 40 s run with
+`powermetrics` sampling (energy impact is Apple's per-process estimate; CPU time and memory are
+the terminal's own process). The phase times come from a separate run without `powermetrics`,
+which slows the floods down.
 
 | | mTerm | iTerm2 |
 | --- | --- | --- |
-| CPU time | 1.18 s | 6.79 s |
-| Busiest second (CPU-s/s) | 0.55 | 1.53 |
-| Peak memory | 48 MB | 134 MB |
+| Energy impact (summed) | 2,462 | 16,388 |
+| CPU time | 1.42 s | 6.62 s |
+| Busiest second (CPU-s/s) | 0.38 | 1.54 |
+| Peak memory | 41 MB | 102 MB |
+| Interrupt wakeups (summed) | 174 | 857 |
+| Idle energy impact per second (median) | 0.00 | 3.83 |
 | `seq` flood | 1.15 s | 2.11 s |
 | Colored (SGR) | 0.28 s | 0.60 s |
 | Thai + CJK | 0.14 s | 0.61 s |
