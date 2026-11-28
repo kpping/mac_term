@@ -17,13 +17,6 @@ use crate::term::*;
 const ATLAS_START: usize = 1024;
 const ATLAS_MAX: usize = 2048;
 const FRAMES: usize = 3;
-/// None = system monospaced font; Some("Family") to pick a specific one.
-const FONT_NAME: Option<&str> = Some("Monaco");
-pub const FONT_PT: f64 = 12.0;
-/// Extra line spacing in points, split evenly above and below each row.
-const LINE_GAP_PT: f64 = 0.0;
-/// Window padding in points (left/right, top/bottom).
-const PAD_PT: (f64, f64) = (5.0, 4.0);
 
 const SHADER: &str = r#"
 #include <metal_stdlib>
@@ -78,9 +71,6 @@ pub struct ViewParams<'a> {
     pub font_pt: f64,
 }
 
-const SELECTION_BG: u32 = 0xb3d7ff;
-const BOLD_FG: u32 = 0xffffff;
-const SELECTION_FG: u32 = 0x000000;
 const MATCH_BG: u32 = 0xe6c84a;
 const MATCH_CUR_BG: u32 = 0xff9a3c;
 const MATCH_FG: u32 = 0x000000;
@@ -125,11 +115,7 @@ pub struct Renderer {
 
 fn build_palette() -> [u32; 256] {
     let mut p = [0u32; 256];
-    let base: [u32; 16] = [
-        0x14191e, 0xb43c2a, 0x00c200, 0xc7c400, 0x2744c7, 0xc040be, 0x00c5c7, 0xc7c7c7,
-        0x686868, 0xdd7975, 0x58e790, 0xece100, 0xa7abf2, 0xe17ee1, 0x60fdff, 0xffffff,
-    ];
-    p[..16].copy_from_slice(&base);
+    p[..16].copy_from_slice(&crate::config::get().ansi);
     let lvl = [0, 95, 135, 175, 215, 255u32];
     for i in 0..216 {
         let (r, g, b) = (lvl[i / 36], lvl[(i / 6) % 6], lvl[i % 6]);
@@ -149,7 +135,7 @@ fn make_atlas(device: &Retained<ProtocolObject<dyn MTLDevice>>, size: usize) -> 
 }
 
 /// Padding in pixels at a backing scale.
-pub fn pad_px(scale: f64) -> (f64, f64) { ((PAD_PT.0 * scale).round(), (PAD_PT.1 * scale).round()) }
+pub fn pad_px(scale: f64) -> (f64, f64) { { let c = crate::config::get(); ((c.padding_x * scale).round(), (c.padding_y * scale).round()) } }
 
 impl Renderer {
     pub fn new(layer: Retained<CAMetalLayer>, gpu: &Gpu) -> Renderer {
@@ -180,7 +166,7 @@ impl Gpu {
         let pipeline = device.newRenderPipelineStateWithDescriptor_error(&pd).ok()?;
         Some(Gpu {
             device, queue, pipeline, sets: Vec::new(),
-            palette: build_palette(), default_fg: 0xdcdcdc, default_bg: 0x15191f,
+            palette: build_palette(), default_fg: crate::config::get().foreground, default_bg: crate::config::get().background,
         })
     }
 
@@ -188,9 +174,10 @@ impl Gpu {
     fn set_index(&mut self, scale: f64, pt: f64) -> usize {
         let pt10 = (pt * 10.0).round() as u32;
         if let Some(i) = self.sets.iter().position(|s| s.scale == scale && s.pt10 == pt10) { return i; }
+        let cfg = crate::config::get();
         let atlas = make_atlas(&self.device, ATLAS_START).expect("atlas texture");
         self.sets.push(GlyphSet {
-            scale, pt10, font: Font::new(FONT_NAME, pt10 as f64 / 10.0, scale, LINE_GAP_PT), atlas, atlas_size: ATLAS_START,
+            scale, pt10, font: Font::new(cfg.font.as_deref(), pt10 as f64 / 10.0, scale, cfg.line_gap), atlas, atlas_size: ATLAS_START,
             cache: HashMap::new(), next_slot: 0, generation: 0,
         });
         self.sets.len() - 1
@@ -254,6 +241,7 @@ impl Gpu {
     }
 
     fn build_row(&mut self, r: &mut Renderer, si: usize, term: &Term, row: usize, cursor: Option<usize>, vp: &ViewParams) -> bool {
+        let cfg = crate::config::get();
         let mut reset = false;
         let sb = term.scrollback.len();
         let l = sb + row - vp.offset;
@@ -274,7 +262,7 @@ impl Gpu {
             let bold = cell.attrs & BOLD != 0;
             let mut fg = match cell.fg.0 >> 24 {
                 1 if bold && (cell.fg.0 & 255) < 8 => self.palette[(cell.fg.0 & 255) as usize + 8],
-                0 if bold => BOLD_FG,
+                0 if bold => cfg.bold_color,
                 _ => self.resolve(cell.fg, self.default_fg),
             };
             let mut bg = self.resolve(cell.bg, self.default_bg);
@@ -284,7 +272,7 @@ impl Gpu {
                 bg = if vp.cur_hit == Some(lo + k) { MATCH_CUR_BG } else { MATCH_BG };
                 fg = MATCH_FG;
             }
-            if vp.sel.is_some_and(|(s, e)| (id, c) >= s && (id, c) <= e) { bg = SELECTION_BG; fg = SELECTION_FG; }
+            if vp.sel.is_some_and(|(s, e)| (id, c) >= s && (id, c) <= e) { bg = cfg.selection_bg; fg = cfg.selection_fg; }
             if cell.attrs & DIM != 0 {
                 fg = (((fg >> 16 & 255) * 6 / 10) << 16) | (((fg >> 8 & 255) * 6 / 10) << 8) | ((fg & 255) * 6 / 10);
             }

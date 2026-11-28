@@ -12,13 +12,10 @@ use objc2_app_kit::*;
 use objc2_foundation::*;
 use objc2_quartz_core::CAMetalLayer;
 
-use crate::gpu::{pad_px, Gpu, Renderer, ViewParams, FONT_PT};
+use crate::gpu::{pad_px, Gpu, Renderer, ViewParams};
 use crate::pty::Pty;
 use crate::term::{Cell, Hit, MouseMode, Term, INVERSE, UNDERLINE};
 
-const SCROLLBACK: usize = 5000;
-/// Treat Option as Meta (ESC prefix) like iTerm's "Esc+" mode. Needed for Option+arrow word jumps.
-const OPTION_AS_META: bool = true;
 /// Minimum time between frames while output streams in (~125 fps). Input-driven redraws are never delayed.
 const READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
 /// How long after the last keypress/click a program may set the clipboard (OSC 52).
@@ -313,7 +310,7 @@ impl Win {
     // ---- zoom, clear, select all ----
     /// Cmd +/-/0: change this window's font size (`None` = reset) and refit the grid.
     fn zoom(&mut self, delta: Option<f64>) {
-        let pt = match delta { Some(d) => (self.font_pt + d).clamp(6.0, 72.0), None => FONT_PT };
+        let pt = match delta { Some(d) => (self.font_pt + d).clamp(6.0, 72.0), None => crate::config::get().font_size };
         if pt == self.font_pt { return; }
         self.font_pt = pt;
         let (w, h) = (self.px.0 / self.scale, self.px.1 / self.scale);
@@ -963,7 +960,7 @@ impl TermView {
         let opt = mods.contains(NSEventModifierFlags::Option);
         self.with(|st| {
             let app = st.term.app_cursor;
-            if opt && OPTION_AS_META && !mods.contains(NSEventModifierFlags::Control) {
+            if opt && crate::config::get().option_as_meta && !mods.contains(NSEventModifierFlags::Control) {
                 let base = event.charactersIgnoringModifiers().map(|c| c.to_string()).unwrap_or_default();
                 let seq: Vec<u8> = match base.chars().next() {
                     Some('\u{F702}') => b"\x1bb".to_vec(),
@@ -1034,6 +1031,14 @@ define_class!(
         #[unsafe(method(newTab:))]
         fn new_tab(&self, _sender: Option<&AnyObject>) { open_window(self.mtm(), Open::Tab); }
 
+        /// Create the config file from a commented template if needed and open it in a text editor.
+        #[unsafe(method(openConfig:))]
+        fn open_config(&self, _sender: Option<&AnyObject>) {
+            if let Some(p) = crate::config::ensure_file() {
+                let _ = std::process::Command::new("open").arg("-t").arg(p).spawn();
+            }
+        }
+
         /// Cmd+1..9: the menu item's tag is the tab number.
         #[unsafe(method(selectTab:))]
         fn select_tab(&self, sender: &NSMenuItem) {
@@ -1085,7 +1090,10 @@ fn build_menu(mtm: MainThreadMarker, app: &NSApplication, delegate: &AppDelegate
         unsafe { i.setTarget(Some(delegate)) };
         i
     };
-    add("mTerm", &[menu_item(mtm, "Quit mTerm", sel!(terminate:), "q")]);
+    add("mTerm", &[
+        targeted("Open Config File\u{2026}", sel!(openConfig:), ","),
+        menu_item(mtm, "Quit mTerm", sel!(terminate:), "q"),
+    ]);
     add("Shell", &[
         targeted("New Window", sel!(newWindow:), "n"),
         targeted("New Tab", sel!(newTab:), "t"),
@@ -1143,7 +1151,7 @@ fn open_window(mtm: MainThreadMarker, mode: Open) {
     let scale = key.as_ref().map(|w| w.backingScaleFactor())
         .or_else(|| NSScreen::mainScreen(mtm).map(|s| s.backingScaleFactor()))
         .unwrap_or(2.0);
-    let Some((cw, ch)) = with_gpu(|g| g.cell_px(scale, FONT_PT)) else { return };
+    let Some((cw, ch)) = with_gpu(|g| g.cell_px(scale, crate::config::get().font_size)) else { return };
     let pad = pad_px(scale);
     // Same size as the current window; otherwise an 80x24 grid using the real font metrics.
     let (w, h) = match key.as_ref().and_then(|k| k.contentView()) {
@@ -1196,10 +1204,10 @@ fn open_window(mtm: MainThreadMarker, mode: Open) {
     };
 
     WINS.with(|m| m.borrow_mut().insert(id, Win {
-        id, term: Term::new(cols, rows, SCROLLBACK), parser: vte::Parser::new(), pty, rend,
+        id, term: Term::new(cols, rows, crate::config::get().scrollback), parser: vte::Parser::new(), pty, rend,
         window: window.clone(), _delegate: delegate, src,
         px: (w * scale, h * scale), scale, cell: (cw, ch), pad,
-        offset: 0, font_pt: FONT_PT, drawn: (0, 0), search: None, sel: None, anchor: None, scroll_acc: 0.0, mouse_btn: None,
+        offset: 0, font_pt: crate::config::get().font_size, drawn: (0, 0), search: None, sel: None, anchor: None, scroll_acc: 0.0, mouse_btn: None,
         last_draw: std::time::Instant::now(), last_input: None, draw_pending: false,
         autoscroll: 0, autoscroll_pending: false, drag_col: 0,
         marked: String::new(), preedit: Vec::new(), frames: 0, shrunk: false,

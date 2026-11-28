@@ -49,15 +49,26 @@ swift tools/make_icon.swift && iconutil -c icns AppIcon.iconset -o AppIcon.icns 
 
 ## Configuration
 
-There is no settings UI or config file yet. Settings are constants in `src/`:
+Settings live in `~/.config/mterm/config` (or `$XDG_CONFIG_HOME/mterm/config`), one `key = value`
+per line, `#` for comments. **mTerm > Open Config File...** (Cmd+,) creates it from a commented
+template and opens it. Settings are read at startup, so restart mTerm after editing. Bad lines are
+reported on stderr and ignored.
 
-| What | Where |
-| --- | --- |
-| Font name and size, line gap, padding | `FONT_NAME`, `FONT_PT`, `LINE_GAP_PT`, `PAD_PT` in `src/gpu.rs` |
-| Colors (ANSI palette, foreground, background, selection) | `build_palette`, `default_fg`, `default_bg`, `SELECTION_*` in `src/gpu.rs` |
-| Light-on-dark text weight | `gamma` in `src/gpu.rs` (lower is heavier) |
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `font` | `Monaco` | Font family, or `system` for the system monospaced font |
+| `font_size` | `12` | Points (Cmd +/- zooms a single window; Cmd+0 returns to this) |
+| `line_gap` | `0` | Extra line spacing in points |
+| `padding_x`, `padding_y` | `5`, `4` | Window padding in points |
+| `scrollback` | `5000` | Lines kept per window or tab |
+| `option_as_meta` | `true` | Option sends ESC-prefixed keys (emacs, readline) |
+| `foreground`, `background` | `#dcdcdc`, `#15191f` | Default text and background colors |
+| `selection_background`, `selection_foreground` | `#b3d7ff`, `#000000` | Selection colors |
+| `bold_color` | `#ffffff` | Bold text that uses the default foreground |
+| `color0` ... `color15` | iTerm2-like | ANSI palette |
 
-The defaults copy the author's iTerm2 dark profile: Monaco 12, `#dcdcdc` on `#15191f`.
+The defaults copy the author's iTerm2 dark profile. Find highlight colors and the light-on-dark
+text weight (`gamma`) are still constants in `src/gpu.rs`.
 
 ## Benchmarks
 
