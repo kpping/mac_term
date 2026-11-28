@@ -19,7 +19,7 @@ const ATLAS_MAX: usize = 2048;
 const FRAMES: usize = 3;
 /// None = system monospaced font; Some("Family") to pick a specific one.
 const FONT_NAME: Option<&str> = Some("Monaco");
-const FONT_PT: f64 = 12.0;
+pub const FONT_PT: f64 = 12.0;
 /// Extra line spacing in points, split evenly above and below each row.
 const LINE_GAP_PT: f64 = 0.0;
 /// Window padding in points (left/right, top/bottom).
@@ -74,6 +74,8 @@ pub struct ViewParams<'a> {
     pub cur_hit: Option<usize>,
     /// Search bar cells drawn right-aligned on the top row (empty = no search).
     pub bar: &'a [Cell],
+    /// Font size of this window in points (zoom).
+    pub font_pt: f64,
 }
 
 const SELECTION_BG: u32 = 0xb3d7ff;
@@ -87,6 +89,8 @@ const MATCH_FG: u32 = 0x000000;
 /// window or tab costs no extra atlas memory.
 struct GlyphSet {
     scale: f64,
+    /// Font size in tenths of a point.
+    pt10: u32,
     font: Font,
     atlas: Retained<ProtocolObject<dyn MTLTexture>>,
     atlas_size: usize,
@@ -181,19 +185,20 @@ impl Gpu {
     }
 
     /// Index of the glyph set for `scale`, created on first use.
-    fn set_index(&mut self, scale: f64) -> usize {
-        if let Some(i) = self.sets.iter().position(|s| s.scale == scale) { return i; }
+    fn set_index(&mut self, scale: f64, pt: f64) -> usize {
+        let pt10 = (pt * 10.0).round() as u32;
+        if let Some(i) = self.sets.iter().position(|s| s.scale == scale && s.pt10 == pt10) { return i; }
         let atlas = make_atlas(&self.device, ATLAS_START).expect("atlas texture");
         self.sets.push(GlyphSet {
-            scale, font: Font::new(FONT_NAME, FONT_PT, scale, LINE_GAP_PT), atlas, atlas_size: ATLAS_START,
+            scale, pt10, font: Font::new(FONT_NAME, pt10 as f64 / 10.0, scale, LINE_GAP_PT), atlas, atlas_size: ATLAS_START,
             cache: HashMap::new(), next_slot: 0, generation: 0,
         });
         self.sets.len() - 1
     }
 
     /// Cell size in pixels at `scale`.
-    pub fn cell_px(&mut self, scale: f64) -> (usize, usize) {
-        let i = self.set_index(scale);
+    pub fn cell_px(&mut self, scale: f64, pt: f64) -> (usize, usize) {
+        let i = self.set_index(scale, pt);
         (self.sets[i].font.cell_w, self.sets[i].font.cell_h)
     }
 
@@ -305,7 +310,7 @@ impl Gpu {
     }
 
     pub fn render(&mut self, r: &mut Renderer, term: &mut Term, vp_px: (f64, f64), scale: f64, vp: &ViewParams) {
-        let si = self.set_index(scale);
+        let si = self.set_index(scale, vp.font_pt);
         let n = term.cols * term.rows;
         let generation = self.sets[si].generation;
         let stale = r.built_for != Some((si, generation));

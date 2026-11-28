@@ -12,7 +12,7 @@ use objc2_app_kit::*;
 use objc2_foundation::*;
 use objc2_quartz_core::CAMetalLayer;
 
-use crate::gpu::{pad_px, Gpu, Renderer, ViewParams};
+use crate::gpu::{pad_px, Gpu, Renderer, ViewParams, FONT_PT};
 use crate::pty::Pty;
 use crate::term::{Cell, Hit, MouseMode, Term, INVERSE, UNDERLINE};
 
@@ -21,6 +21,8 @@ const SCROLLBACK: usize = 5000;
 const OPTION_AS_META: bool = true;
 /// Minimum time between frames while output streams in (~125 fps). Input-driven redraws are never delayed.
 const READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
+/// How long after the last keypress/click a program may set the clipboard (OSC 52).
+const OSC52_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 const MIN_FRAME: std::time::Duration = std::time::Duration::from_millis(8);
 /// Drag auto-scroll tick (only runs while the mouse is held outside the text area).
 const AUTOSCROLL_TICK_MS: i64 = 50;
@@ -62,6 +64,8 @@ struct Win {
     pad: (f64, f64),
     // view state
     offset: usize,
+    /// Font size in points for this window (Cmd +/- zoom).
+    font_pt: f64,
     /// `scrolled_total` and `offset` as of the last frame actually drawn. Mouse positions refer to
     /// what the user saw, so they map through these, not through newer unseen output.
     drawn: (u64, usize),
@@ -71,6 +75,8 @@ struct Win {
     scroll_acc: f64,
     mouse_btn: Option<u8>,
     last_draw: std::time::Instant,
+    /// When the user last sent input to the shell. OSC 52 writes are honored only shortly after.
+    last_input: Option<std::time::Instant>,
     draw_pending: bool,
     /// Lines per tick while dragging past the top (+) or bottom (-) edge; 0 = off.
     autoscroll: i64,
@@ -152,6 +158,14 @@ extern "C" fn on_pty_readable(ctx: *mut c_void) {
         if !st.term.reply.is_empty() {
             let r = std::mem::take(&mut st.term.reply);
             let _ = st.pty.write_all(&r);
+        }
+        if let Some(text) = st.term.clipboard.take() {
+            // OSC 52 write: only right after user input, so `cat file` can't clobber the clipboard.
+            if st.last_input.is_some_and(|t| t.elapsed() < OSC52_WINDOW) {
+                let pb = NSPasteboard::generalPasteboard();
+                pb.clearContents();
+                unsafe { pb.setString_forType(&NSString::from_str(&text), NSPasteboardTypeString) };
+            }
         }
         if st.offset > 0 {
             // Keep the scrolled-back view anchored to the same content.
@@ -261,7 +275,7 @@ impl Win {
             offset: self.offset,
             sel: self.sel.as_ref().map(|s| sel_range(&self.term, s)),
             preedit: &self.preedit,
-            hits, cur_hit, bar: &bar,
+            hits, cur_hit, bar: &bar, font_pt: self.font_pt,
         };
         self.frames += 1;
         let (rend, term, px, scale) = (&mut self.rend, &mut self.term, self.px, self.scale);
@@ -277,7 +291,7 @@ impl Win {
     fn resize(&mut self, w: f64, h: f64, scale: f64) {
         if scale != self.scale { self.term.mark_all_dirty(); }
         self.scale = scale;
-        self.cell = with_gpu(|g| g.cell_px(scale)).unwrap_or(self.cell);
+        self.cell = with_gpu(|g| g.cell_px(scale, self.font_pt)).unwrap_or(self.cell);
         self.pad = pad_px(scale);
         self.rend.layer.setContentsScale(scale);
         self.px = ((w * scale).max(1.0).round(), (h * scale).max(1.0).round());
@@ -294,6 +308,35 @@ impl Win {
         }
         self.term.mark_all_dirty();
         self.redraw();
+    }
+
+    // ---- zoom, clear, select all ----
+    /// Cmd +/-/0: change this window's font size (`None` = reset) and refit the grid.
+    fn zoom(&mut self, delta: Option<f64>) {
+        let pt = match delta { Some(d) => (self.font_pt + d).clamp(6.0, 72.0), None => FONT_PT };
+        if pt == self.font_pt { return; }
+        self.font_pt = pt;
+        let (w, h) = (self.px.0 / self.scale, self.px.1 / self.scale);
+        self.resize(w, h, self.scale);
+    }
+
+    /// Cmd+K: clear scrollback and screen, keeping the current prompt.
+    fn clear_buffer(&mut self) {
+        if self.term.on_alt { return; }
+        self.term.clear_buffer();
+        self.offset = 0;
+        self.sel = None;
+        self.anchor = None;
+        self.rescan(0);
+        self.dirty_redraw();
+    }
+
+    /// Cmd+A: select all text, scrollback included.
+    fn select_all(&mut self) {
+        if self.search.is_some() { return; }
+        let (anchor, head) = self.term.content_range();
+        self.sel = Some(Selection { anchor, head, mode: 1 });
+        self.dirty_redraw();
     }
 
     // ---- prompt navigation (Cmd+Up / Cmd+Down, needs shell integration marks) ----
@@ -414,6 +457,7 @@ impl Win {
 
     /// Send user input to the shell: snaps the view to the live screen and drops the selection.
     fn send_input(&mut self, bytes: &[u8]) {
+        self.last_input = Some(std::time::Instant::now());
         let _ = self.pty.write_all(bytes);
         if self.offset != 0 || self.sel.is_some() {
             self.offset = 0;
@@ -462,6 +506,7 @@ impl Win {
             let b = if release { (b & !3) | 3 } else { b };
             vec![0x1b, b'[', b'M', 32 + b, 33 + col as u8, 33 + row as u8]
         };
+        self.last_input = Some(std::time::Instant::now());
         let _ = self.pty.write_all(&msg);
     }
 
@@ -700,6 +745,21 @@ define_class!(
                 unsafe { pb.setString_forType(&NSString::from_str(&text), NSPasteboardTypeString) };
             }
         }
+
+        #[unsafe(method(zoomIn:))]
+        fn zoom_in(&self, _sender: Option<&AnyObject>) { self.with(|st| st.zoom(Some(1.0))); }
+
+        #[unsafe(method(zoomOut:))]
+        fn zoom_out(&self, _sender: Option<&AnyObject>) { self.with(|st| st.zoom(Some(-1.0))); }
+
+        #[unsafe(method(zoomReset:))]
+        fn zoom_reset(&self, _sender: Option<&AnyObject>) { self.with(|st| st.zoom(None)); }
+
+        #[unsafe(method(clearBuffer:))]
+        fn clear_buffer(&self, _sender: Option<&AnyObject>) { self.with(|st| st.clear_buffer()); }
+
+        #[unsafe(method(selectAll:))]
+        fn select_all(&self, _sender: Option<&AnyObject>) { self.with(|st| st.select_all()); }
 
         #[unsafe(method(previousPrompt:))]
         fn previous_prompt(&self, _sender: Option<&AnyObject>) { self.with(|st| st.jump_prompt(-1)); }
@@ -1034,6 +1094,13 @@ fn build_menu(mtm: MainThreadMarker, app: &NSApplication, delegate: &AppDelegate
     add("Edit", &[
         menu_item(mtm, "Copy", sel!(copy:), "c"),
         menu_item(mtm, "Paste", sel!(paste:), "v"),
+        menu_item(mtm, "Select All", sel!(selectAll:), "a"),
+        menu_item(mtm, "Clear Buffer", sel!(clearBuffer:), "k"),
+    ]);
+    add("View", &[
+        menu_item(mtm, "Bigger", sel!(zoomIn:), "+"),
+        menu_item(mtm, "Smaller", sel!(zoomOut:), "-"),
+        menu_item(mtm, "Actual Size", sel!(zoomReset:), "0"),
     ]);
     add("Find", &[
         menu_item(mtm, "Find…", sel!(startSearch:), "f"),
@@ -1076,7 +1143,7 @@ fn open_window(mtm: MainThreadMarker, mode: Open) {
     let scale = key.as_ref().map(|w| w.backingScaleFactor())
         .or_else(|| NSScreen::mainScreen(mtm).map(|s| s.backingScaleFactor()))
         .unwrap_or(2.0);
-    let Some((cw, ch)) = with_gpu(|g| g.cell_px(scale)) else { return };
+    let Some((cw, ch)) = with_gpu(|g| g.cell_px(scale, FONT_PT)) else { return };
     let pad = pad_px(scale);
     // Same size as the current window; otherwise an 80x24 grid using the real font metrics.
     let (w, h) = match key.as_ref().and_then(|k| k.contentView()) {
@@ -1132,8 +1199,8 @@ fn open_window(mtm: MainThreadMarker, mode: Open) {
         id, term: Term::new(cols, rows, SCROLLBACK), parser: vte::Parser::new(), pty, rend,
         window: window.clone(), _delegate: delegate, src,
         px: (w * scale, h * scale), scale, cell: (cw, ch), pad,
-        offset: 0, drawn: (0, 0), search: None, sel: None, anchor: None, scroll_acc: 0.0, mouse_btn: None,
-        last_draw: std::time::Instant::now(), draw_pending: false,
+        offset: 0, font_pt: FONT_PT, drawn: (0, 0), search: None, sel: None, anchor: None, scroll_acc: 0.0, mouse_btn: None,
+        last_draw: std::time::Instant::now(), last_input: None, draw_pending: false,
         autoscroll: 0, autoscroll_pending: false, drag_col: 0,
         marked: String::new(), preedit: Vec::new(), frames: 0, shrunk: false,
     }));

@@ -106,6 +106,8 @@ pub struct Term {
     pub origin: bool,
     pub title: Option<String>,
     pub title_dirty: bool,
+    /// Text from an OSC 52 clipboard write, waiting for the view to put it on the clipboard.
+    pub clipboard: Option<String>,
     /// Bytes to write back to the child (DSR, DA replies).
     pub reply: Vec<u8>,
     /// OSC 133 shell integration: the shell is sitting at a prompt (after mark A, before C).
@@ -139,13 +141,43 @@ impl Term {
             on_alt: false, cursor_visible: true, app_cursor: false,
             bracketed_paste: false, mouse: MouseMode::Off, mouse_sgr: false,
             autowrap: true, origin: false,
-            title: None, title_dirty: false,
+            title: None, title_dirty: false, clipboard: None,
             reply: Vec::new(), at_prompt: false, prompt_start: 0, prompts: Vec::new(), integrated: false,
             pool: Vec::new(), pool_map: HashMap::new(),
             last_printed: None,
         };
         t.reset_tabs();
         t
+    }
+
+    /// Cmd+K: drop the scrollback and everything on screen except the current prompt (or the
+    /// cursor line), which moves to the top so the shell stays consistent. Main screen only.
+    pub fn clear_buffer(&mut self) {
+        if self.on_alt { return; }
+        self.scrollback.clear();
+        self.scrollback_wrapped.clear();
+        self.prompts.clear();
+        let cur = self.cur_row;
+        let start = if self.at_prompt && self.prompt_start >= self.scrolled_total {
+            ((self.prompt_start - self.scrolled_total) as usize).min(cur)
+        } else { cur };
+        let keep: Vec<Row> = self.grid.drain(start..=cur).collect();
+        let n = keep.len();
+        self.grid = keep;
+        while self.grid.len() < self.rows { self.grid.push(self.blank_row()); }
+        self.cur_row = cur - start;
+        self.prompt_start = self.scrolled_total;
+        let _ = n;
+        self.mark_all_dirty();
+    }
+
+    /// Row ids spanning everything worth selecting: all scrollback through the last used row.
+    pub fn content_range(&self) -> ((u64, usize), (u64, usize)) {
+        let first = if self.on_alt { self.scrolled_total } else { self.scrolled_total - self.scrollback.len() as u64 };
+        let last_row = (0..self.rows).rev()
+            .find(|&r| r <= self.cur_row || self.grid[r].cells.iter().any(|c| *c != Cell::BLANK))
+            .unwrap_or(0);
+        ((first, 0), (self.scrolled_total + last_row as u64, self.cols - 1))
     }
 
     fn record_prompt(&mut self, id: u64) {
@@ -686,6 +718,31 @@ impl Term {
 
 }
 
+/// Largest OSC 52 payload accepted (decoded bytes).
+const OSC52_MAX: usize = 1 << 20;
+
+/// Standard base64 (padding and whitespace optional). None on invalid input or if it exceeds `max`.
+fn base64_decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len() / 4 * 3);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &b in data {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A', b'a'..=b'z' => b - b'a' + 26, b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62, b'/' => 63,
+            b'=' | b' ' | b'\r' | b'\n' => continue,
+            _ => return None,
+        };
+        acc = acc << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            if out.len() > max { return None; }
+        }
+    }
+    Some(out)
+}
+
 fn arg(params: &Params, n: usize, default: usize) -> usize {
     match params.iter().nth(n).and_then(|p| p.first()).copied() {
         Some(0) | None => default,
@@ -833,6 +890,17 @@ impl Perform for Term {
             }
             return;
         }
+        if params.first() == Some(&&b"52"[..]) {
+            // Clipboard write: 52 ; <targets> ; <base64>. Queries ("?") are never answered, so a
+            // program can't read what the user copied.
+            if let Some(data) = params.get(2).filter(|d| d.as_ref() != b"?") {
+                if let Some(bytes) = base64_decode(data, OSC52_MAX) {
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    if !text.is_empty() { self.clipboard = Some(text); }
+                }
+            }
+            return;
+        }
         if let (Some(&[b'0' | b'2']), Some(t)) = (params.first().map(|p| &p[..]), params.get(1)) {
             self.title = Some(String::from_utf8_lossy(t).into_owned());
             self.title_dirty = true;
@@ -883,6 +951,41 @@ mod tests {
         assert_eq!(t.prompts.len(), n);
         t.resize(30, 4);
         assert!(t.prompts.is_empty());
+    }
+
+    #[test]
+    fn clear_buffer_keeps_only_the_prompt() {
+        let mut t = Term::new(20, 5, 100);
+        for i in 0..8 { feed(&mut t, &format!("line{i}\r\n")); }
+        feed(&mut t, "\x1b]133;A\x07$ ");
+        t.clear_buffer();
+        assert!(t.scrollback.is_empty());
+        assert_eq!(line(&t, 0), "$");
+        assert_eq!((t.cur_row, t.cur_col), (0, 2));
+        for r in 1..5 { assert_eq!(line(&t, r), ""); }
+        // The shell keeps working from the new position.
+        feed(&mut t, "ls\r\nout\r\n");
+        assert_eq!(line(&t, 0), "$ ls");
+        assert_eq!(line(&t, 1), "out");
+        let ((a, _), (b, _)) = t.content_range();
+        assert_eq!(b - a, 2);
+    }
+
+    #[test]
+    fn osc52_writes_clipboard_but_never_reads() {
+        let mut t = Term::new(20, 4, 10);
+        feed(&mut t, "\x1b]52;c;aGVsbG8gd29ybGQ=\x07");
+        assert_eq!(t.clipboard.take().as_deref(), Some("hello world"));
+        feed(&mut t, "\x1b]52;c;?\x07");
+        assert!(t.clipboard.is_none() && t.reply.is_empty());
+        feed(&mut t, "\x1b]52;;4pyT\x1b\\"); // empty target, UTF-8 check mark, ST terminator
+        assert_eq!(t.clipboard.take().as_deref(), Some("\u{2713}"));
+        feed(&mut t, "\x1b]52;c;!!!\x07");
+        assert!(t.clipboard.is_none());
+        // Large payloads (beyond vte's old 1 KiB OSC limit) arrive intact.
+        let big = "QUJD".repeat(5000);
+        feed(&mut t, &format!("\x1b]52;c;{big}\x07"));
+        assert_eq!(t.clipboard.take().map(|s| s.len()), Some(15000));
     }
 
     #[test]
