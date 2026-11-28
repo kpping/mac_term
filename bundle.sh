@@ -3,8 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-NAME=mterm
-APP="$NAME.app"
+NAME=mterm          # cargo binary name
+DISPLAY=macTerm     # app name shown to the user
+APP="$DISPLAY.app"
 VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
 
 if [[ " $* " == *" --universal "* ]]; then
@@ -35,9 +36,9 @@ cat > "$APP/Contents/Info.plist" <<EOF
 <plist version="1.0">
 <dict>
     <key>CFBundleExecutable</key><string>$NAME</string>
-    <key>CFBundleIdentifier</key><string>me.kpping.$NAME</string>
-    <key>CFBundleName</key><string>$NAME</string>
-    <key>CFBundleDisplayName</key><string>$NAME</string>
+    <key>CFBundleIdentifier</key><string>me.kpping.macterm</string>
+    <key>CFBundleName</key><string>$DISPLAY</string>
+    <key>CFBundleDisplayName</key><string>$DISPLAY</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
     <key>CFBundleVersion</key><string>$VERSION</string>
@@ -55,7 +56,7 @@ codesign --force --sign - "$APP"
 echo "Built $APP"
 
 if [[ " $* " == *" --install "* ]]; then
-    rm -rf "/Applications/$APP"
+    rm -rf "/Applications/$APP" /Applications/mterm.app
     cp -R "$APP" /Applications/
     echo "Installed to /Applications/$APP"
 fi

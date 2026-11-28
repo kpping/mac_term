@@ -804,7 +804,7 @@ fn build_menu(mtm: MainThreadMarker, app: &NSApplication, delegate: &AppDelegate
         unsafe { i.setTarget(Some(delegate)) };
         i
     };
-    add("mterm", &[menu_item(mtm, "Quit mterm", sel!(terminate:), "q")]);
+    add("macTerm", &[menu_item(mtm, "Quit macTerm", sel!(terminate:), "q")]);
     add("Shell", &[
         targeted("New Window", sel!(newWindow:), "n"),
         targeted("New Tab", sel!(newTab:), "t"),
@@ -862,7 +862,7 @@ fn open_window(mtm: MainThreadMarker, mode: Open) {
             style, NSBackingStoreType::Buffered, false,
         )
     };
-    window.setTitle(ns_string!("mterm"));
+    window.setTitle(ns_string!("macTerm"));
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTabbingIdentifier(ns_string!("mterm"));
 
