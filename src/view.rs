@@ -315,22 +315,49 @@ impl Win {
         let tab = self.window.tab();
         let mut views: Vec<Retained<NSView>> = Vec::new();
         if let Some(c) = &color {
-            let dot = NSTextField::labelWithString(ns_string!("\u{25CF}"), mtm);
-            dot.setTextColor(Some(c));
-            dot.setFont(Some(&NSFont::systemFontOfSize(7.0)));
-            views.push(Retained::into_super(Retained::into_super(dot)));
+            // A drawn circle, not a "●" glyph: a glyph sits wherever its font's line box puts it,
+            // which reads as off-center next to the title and the hint.
+            let dot = NSView::new(mtm);
+            dot.setWantsLayer(true);
+            if let Some(layer) = dot.layer() {
+                layer.setCornerRadius(3.0);
+                layer.setBackgroundColor(Some(&c.CGColor()));
+            }
+            dot.setTranslatesAutoresizingMaskIntoConstraints(false);
+            NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&[
+                dot.widthAnchor().constraintEqualToConstant(6.0),
+                dot.heightAnchor().constraintEqualToConstant(6.0),
+            ]));
+            views.push(dot);
         }
         if let Some(n) = self.tab_number {
+            let font = NSFont::monospacedDigitSystemFontOfSize_weight(10.0, unsafe { NSFontWeightRegular });
             let hint = NSTextField::labelWithString(&NSString::from_str(&format!("\u{2318}{n}")), mtm);
-            hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
-            hint.setFont(Some(&NSFont::systemFontOfSize(10.0)));
-            views.push(Retained::into_super(Retained::into_super(hint)));
+            // Quieter than the title, so the hint doesn't pull the tab's visual weight to the right.
+            hint.setTextColor(Some(&NSColor::secondaryLabelColor().colorWithAlphaComponent(0.8)));
+            hint.setFont(Some(&font));
+            // A label centers its line box (ascender..descender), but the glyphs (⌘ and digits) are
+            // cap-height tall and sit low in it. Shift the label so the caps' midline is the center.
+            let line_mid = (font.ascender() + font.descender()) / 2.0;
+            let dy = ((line_mid - font.capHeight() / 2.0) * 2.0).round() / 2.0; // snap to device pixels
+            hint.setTranslatesAutoresizingMaskIntoConstraints(false);
+            let wrap = NSView::new(mtm);
+            wrap.setTranslatesAutoresizingMaskIntoConstraints(false);
+            wrap.addSubview(&hint);
+            NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&[
+                hint.leadingAnchor().constraintEqualToAnchor(&wrap.leadingAnchor()),
+                hint.trailingAnchor().constraintEqualToAnchor(&wrap.trailingAnchor()),
+                hint.centerYAnchor().constraintEqualToAnchor_constant(&wrap.centerYAnchor(), dy),
+                wrap.heightAnchor().constraintEqualToAnchor(&hint.heightAnchor()),
+            ]));
+            views.push(wrap);
         }
         if views.is_empty() {
             tab.setAccessoryView(None);
         } else {
             let stack = NSStackView::stackViewWithViews(&NSArray::from_retained_slice(&views), mtm);
-            stack.setSpacing(3.0);
+            stack.setSpacing(4.0);
+            stack.setAlignment(NSLayoutAttribute::CenterY);
             tab.setAccessoryView(Some(&stack));
         }
         let tip = NSString::from_str(tip);
