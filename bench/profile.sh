@@ -23,7 +23,7 @@ foot_mb() { # summed memory footprint of pids, MB
 echo "[$label] sampling ${secs}s, pids: ${pids[*]}"
 c0=$(cpu_secs); peak=0; peakcpu=0; prev=$c0; end=$((SECONDS + secs)); n=0
 if sudo -n true 2>/dev/null; then
-  sudo powermetrics --samplers tasks --show_process_energy -i 1000 -n "$secs" > "/tmp/powermetrics-$label.txt" 2>&1 &
+  sudo powermetrics --samplers tasks,cpu_power --show-process-energy -i 1000 -n "$secs" > "/tmp/powermetrics-$label.txt" 2>&1 &
 fi
 while [ $SECONDS -lt $end ]; do
   sleep 1; n=$((n+1))

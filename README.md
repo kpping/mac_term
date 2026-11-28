@@ -58,7 +58,21 @@ The defaults copy the author's iTerm2 dark profile: Monaco 12, `#dcdcdc` on `#15
 ## Benchmarks
 
 `bench/workload.sh` generates output and `bench/profile.sh` samples a terminal's CPU, peak memory
-and energy while it runs, so mTerm and iTerm2 can be compared.
+and energy while it runs, so mTerm and iTerm2 can be compared. Energy needs root:
+`sudo bash bench/profile.sh <label> <seconds> <pid>...`.
+
+Results on one MacBook Pro (single run each, not identical window sizes; energy impact is
+Apple's per-process estimate from `powermetrics`). The workload is the four flood phases plus
+idle time, sampled for 45 s:
+
+| | mTerm | iTerm2 |
+| --- | --- | --- |
+| Energy impact (summed) | 2,517 | 16,092 |
+| CPU time | 1.46 s | 6.97 s |
+| Peak memory | 38 MB | 121 MB |
+| Interrupt wakeups (summed) | 175 | 1,013 |
+| Idle energy impact per second (median) | 0.01 | 1.31 |
+| `seq` / colored / Thai+CJK / `yes` | 2.57 / 0.57 / 0.22 / 0.79 s | 2.15 / 0.60 / 0.61 / 0.95 s |
 
 ## Layout
 

@@ -20,6 +20,7 @@ const SCROLLBACK: usize = 5000;
 /// Treat Option as Meta (ESC prefix) like iTerm's "Esc+" mode. Needed for Option+arrow word jumps.
 const OPTION_AS_META: bool = true;
 /// Minimum time between frames while output streams in (~125 fps). Input-driven redraws are never delayed.
+const READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
 const MIN_FRAME: std::time::Duration = std::time::Duration::from_millis(8);
 /// Drag auto-scroll tick (only runs while the mouse is held outside the text area).
 const AUTOSCROLL_TICK_MS: i64 = 50;
@@ -124,13 +125,17 @@ extern "C" fn on_pty_readable(ctx: *mut c_void) {
     let dead = with_win(id, |st| {
         let mut dead = false;
         let before = st.term.scrolled_total;
-        // Bounded per wakeup so input/resize events stay responsive under `yes`.
-        for _ in 0..4 {
+        // Drain until the PTY would block so a flood costs one render per frame, not one per
+        // 1 KB read. The time budget keeps input/resize events responsive under `yes`; the
+        // dispatch source is level-triggered, so any leftover refires.
+        let start = std::time::Instant::now();
+        loop {
             match st.pty.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => st.parser.advance(&mut st.term, &buf[..n]),
                 Err(_) => { dead = true; break; }
             }
+            if start.elapsed() >= READ_BUDGET { break; }
         }
         if !st.term.reply.is_empty() {
             let r = std::mem::take(&mut st.term.reply);
@@ -242,6 +247,10 @@ impl Win {
         self.frames += 1;
         let (rend, term, px, scale) = (&mut self.rend, &mut self.term, self.px, self.scale);
         with_gpu(|g| g.render(rend, term, px, scale, &vp));
+        // Stamp the END of the frame: render blocks on the display (nextDrawable), and counting
+        // that time would let the next frame start immediately, so a flood would never get a
+        // stretch of unblocked draining and the child would stall on a full PTY buffer.
+        self.last_draw = std::time::Instant::now();
     }
 
     fn sel_range(&self, s: &Selection) -> (Pos, Pos) { sel_range(&self.term, s) }
