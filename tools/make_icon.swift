@@ -32,13 +32,13 @@ func render(_ px: Int) -> Data {
     }
     // Prompt chevron
     g.setStrokeColor(col(0x58e790)); g.setLineWidth(46 * k); g.setLineCap(.round); g.setLineJoin(.round)
-    g.move(to: CGPoint(x: 310 * k, y: 585 * k))
-    g.addLine(to: CGPoint(x: 405 * k, y: 520 * k))
-    g.addLine(to: CGPoint(x: 310 * k, y: 455 * k))
+    g.move(to: CGPoint(x: 344 * k, y: 585 * k))
+    g.addLine(to: CGPoint(x: 439 * k, y: 520 * k))
+    g.addLine(to: CGPoint(x: 344 * k, y: 455 * k))
     g.strokePath()
     // Cursor block
     g.setFillColor(col(0xdcdcdc))
-    g.addPath(CGPath(roundedRect: CGRect(x: 560 * k, y: 398 * k, width: 170 * k, height: 38 * k),
+    g.addPath(CGPath(roundedRect: CGRect(x: 534 * k, y: 398 * k, width: 170 * k, height: 38 * k),
         cornerWidth: 11 * k, cornerHeight: 11 * k, transform: nil))
     g.fillPath()
     g.restoreGState()
