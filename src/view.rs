@@ -14,7 +14,7 @@ use objc2_quartz_core::CAMetalLayer;
 
 use crate::gpu::{pad_px, Gpu, Renderer, ViewParams};
 use crate::pty::Pty;
-use crate::term::{Cell, MouseMode, Term, UNDERLINE};
+use crate::term::{Cell, Hit, MouseMode, Term, INVERSE, UNDERLINE};
 
 const SCROLLBACK: usize = 5000;
 /// Treat Option as Meta (ESC prefix) like iTerm's "Esc+" mode. Needed for Option+arrow word jumps.
@@ -27,6 +27,14 @@ const AUTOSCROLL_TICK_MS: i64 = 50;
 const NOT_FOUND: usize = isize::MAX as usize;
 
 type Pos = (u64, usize); // (stable row id, column)
+
+/// Cmd+F search state. Hits use stable row ids, so they survive new output (until the next rescan).
+#[derive(Default)]
+struct Search {
+    query: String,
+    hits: Vec<Hit>,
+    cur: usize,
+}
 
 #[derive(Clone, Copy)]
 struct Selection {
@@ -54,6 +62,7 @@ struct Win {
     pad: (f64, f64),
     // view state
     offset: usize,
+    search: Option<Search>,
     sel: Option<Selection>,
     anchor: Option<Pos>,
     scroll_acc: f64,
@@ -238,11 +247,17 @@ impl Win {
             self.rend.layer.setDrawableSize(NSSize::new(self.px.0, self.px.1));
         }
         self.offset = self.offset.min(self.term.scrollback.len());
+        let bar = self.search_bar();
+        let (hits, cur_hit): (&[Hit], _) = match &self.search {
+            Some(sr) => (&sr.hits, (!sr.hits.is_empty()).then_some(sr.cur)),
+            None => (&[], None),
+        };
         // Render needs &mut Term and the other fields at once; split the borrow.
         let vp = ViewParams {
             offset: self.offset,
             sel: self.sel.as_ref().map(|s| sel_range(&self.term, s)),
             preedit: &self.preedit,
+            hits, cur_hit, bar: &bar,
         };
         self.frames += 1;
         let (rend, term, px, scale) = (&mut self.rend, &mut self.term, self.px, self.scale);
@@ -271,9 +286,107 @@ impl Win {
             self.term.resize(cols, rows);
             self.pty.resize(cols as u16, rows as u16);
             self.sel = None;
+            self.rescan(0);
         }
         self.term.mark_all_dirty();
         self.redraw();
+    }
+
+    // ---- search (Cmd+F) ----
+    fn start_search(&mut self) {
+        if self.search.is_none() {
+            self.search = Some(Search::default());
+            self.dirty_redraw();
+        }
+    }
+
+    /// Close the bar and leave the current hit selected (so Cmd+C copies it).
+    fn close_search(&mut self) {
+        let Some(sr) = self.search.take() else { return };
+        if let Some(&(id, c0, c1)) = sr.hits.get(sr.cur) {
+            self.sel = Some(Selection { anchor: (id, c0), head: (id, c1), mode: 1 });
+        }
+        self.dirty_redraw();
+    }
+
+    /// Recompute hits after the query, the text or the size changed. `dir` picks the current
+    /// hit relative to the previous one: 1 = next after it, -1 = previous, 0 = stay on it.
+    /// A fresh query (no previous hit) lands on the last hit, nearest the prompt.
+    fn rescan(&mut self, dir: i32) {
+        let Some(sr) = &mut self.search else { return };
+        let prev = sr.hits.get(sr.cur).copied();
+        sr.hits = self.term.find_all(&sr.query);
+        let n = sr.hits.len();
+        sr.cur = match (prev, n) {
+            (_, 0) => 0,
+            (None, _) => n - 1,
+            (Some(p), _) => {
+                let pk = (p.0, p.1);
+                let key = |h: &Hit| (h.0, h.1);
+                match dir {
+                    1 => sr.hits.iter().position(|h| key(h) > pk).unwrap_or(0),
+                    -1 => sr.hits.iter().rposition(|h| key(h) < pk).unwrap_or(n - 1),
+                    _ => sr.hits.iter().position(|h| key(h) >= pk).unwrap_or(n - 1),
+                }
+            }
+        };
+        self.reveal();
+        self.dirty_redraw();
+    }
+
+    fn search_step(&mut self, dir: i32) {
+        if self.search.is_some() { self.rescan(dir); }
+    }
+
+    /// Scroll so the current hit is on screen (centered when it isn't already).
+    fn reveal(&mut self) {
+        if self.term.on_alt { return; }
+        let Some(&(id, _, _)) = self.search.as_ref().and_then(|s| s.hits.get(s.cur)) else { return };
+        let sb = self.term.scrollback.len() as i64;
+        let line = id as i64 - (self.term.scrolled_total as i64 - sb);
+        let rows = self.term.rows as i64;
+        let top = sb - self.offset as i64;
+        if line < 0 || (line >= top && line < top + rows) { return; }
+        self.offset = (sb - (line - rows / 2).clamp(0, sb)) as usize;
+    }
+
+    fn search_input(&mut self, text: &str) {
+        let Some(sr) = &mut self.search else { return };
+        sr.query.extend(text.chars().filter(|c| !c.is_control()));
+        sr.cur = 0;
+        sr.hits.clear(); // a changed query starts over from the last hit
+        self.rescan(0);
+    }
+
+    fn search_backspace(&mut self) {
+        let Some(sr) = &mut self.search else { return };
+        sr.query.pop();
+        sr.hits.clear();
+        self.rescan(0);
+    }
+
+    /// The bar drawn on the top row: " Find: query▏    3/12 ". Empty when not searching.
+    fn search_bar(&mut self) -> Vec<Cell> {
+        let Some(sr) = &self.search else { return Vec::new() };
+        let width = self.term.cols.min(44);
+        let label = if sr.query.is_empty() { String::new() }
+            else if sr.hits.is_empty() { " no matches ".to_string() }
+            else { format!(" {}/{} ", sr.cur + 1, sr.hits.len()) };
+        let text = format!("{}{}", sr.query, self.marked);
+        let avail = width.saturating_sub(" Find: ".len() + 1 + label.len());
+        let mut q = self.term.make_cells(&text, INVERSE);
+        // Keep the tail of a long query visible; never start on a wide char's second half.
+        let mut drop = q.len().saturating_sub(avail);
+        while q.get(drop).is_some_and(|c| c.attrs & crate::term::WIDE_CONT != 0) { drop += 1; }
+        q.drain(..drop.min(q.len()));
+        let mut bar = self.term.make_cells(" Find: ", INVERSE);
+        bar.extend(q);
+        bar.extend(self.term.make_cells("\u{258F}", INVERSE));
+        let tail = self.term.make_cells(&label, INVERSE);
+        while bar.len() + tail.len() < width { bar.push(Cell { attrs: INVERSE, ..Cell::BLANK }); }
+        bar.extend(tail);
+        bar.truncate(width);
+        bar
     }
 
     fn dirty_redraw(&mut self) { self.term.mark_all_dirty(); self.redraw(); }
@@ -430,6 +543,7 @@ impl Win {
     }
 
     fn paste(&mut self, text: &str) {
+        if self.search.is_some() { self.search_input(text.lines().next().unwrap_or("")); return; }
         // Strip ESC so pasted text can't close bracketed-paste early or inject sequences.
         let clean: String = text.chars().filter(|&c| c != '\x1b').collect();
         let mut out = Vec::with_capacity(clean.len() + 12);
@@ -446,6 +560,7 @@ impl Win {
     // ---- IME ----
     fn set_marked(&mut self, text: &str) {
         self.marked = text.to_string();
+        if self.search.is_some() { self.preedit.clear(); self.dirty_redraw(); return; }
         self.preedit = if text.is_empty() { Vec::new() } else { self.term.make_cells(text, UNDERLINE) };
         self.dirty_redraw();
     }
@@ -453,6 +568,7 @@ impl Win {
     fn commit(&mut self, text: &str) {
         self.marked.clear();
         self.preedit.clear();
+        if self.search.is_some() { self.search_input(text); return; }
         self.send_input(text.as_bytes());
         self.dirty_redraw();
     }
@@ -526,6 +642,12 @@ define_class!(
             let mods = event.modifierFlags();
             if mods.contains(NSEventModifierFlags::Command) { return; } // menu shortcuts only
             let composing = self.with(|st| !st.marked.is_empty()).unwrap_or(false);
+            if self.with(|st| st.search.is_some()).unwrap_or(false) {
+                if !composing && self.handle_search_key(event, mods) { return; }
+                let events = NSArray::from_slice(&[event]);
+                self.interpretKeyEvents(&events);
+                return;
+            }
             if !composing && self.handle_direct_key(event, mods) { return; }
             // Everything else goes through the input method (IME, dead keys, plain text).
             let events = NSArray::from_slice(&[event]);
@@ -544,6 +666,15 @@ define_class!(
                 unsafe { pb.setString_forType(&NSString::from_str(&text), NSPasteboardTypeString) };
             }
         }
+
+        #[unsafe(method(startSearch:))]
+        fn start_search(&self, _sender: Option<&AnyObject>) { self.with(|st| st.start_search()); }
+
+        #[unsafe(method(findNext:))]
+        fn find_next(&self, _sender: Option<&AnyObject>) { self.with(|st| st.search_step(1)); }
+
+        #[unsafe(method(findPrevious:))]
+        fn find_previous(&self, _sender: Option<&AnyObject>) { self.with(|st| st.search_step(-1)); }
 
         #[unsafe(method(paste:))]
         fn paste(&self, _sender: Option<&AnyObject>) {
@@ -680,6 +811,19 @@ impl TermView {
             }
             _ => st.mouse_up(row, col, mods),
         });
+    }
+
+    /// Keys the search bar handles itself: Esc closes, Return/Shift+Return step, Delete edits.
+    /// Everything else (text, IME) falls through to the input method.
+    fn handle_search_key(&self, event: &NSEvent, mods: NSEventModifierFlags) -> bool {
+        let shift = mods.contains(NSEventModifierFlags::Shift);
+        match event.keyCode() {
+            53 => { self.with(|st| st.close_search()); true }
+            36 | 76 => { self.with(|st| st.search_step(if shift { -1 } else { 1 })); true }
+            51 => { self.with(|st| st.search_backspace()); true }
+            _ => event.characters().and_then(|c| c.to_string().chars().next())
+                .is_some_and(|c| ('\u{F700}'..='\u{F8FF}').contains(&c)), // swallow arrows etc.
+        }
     }
 
     /// Keys that bypass the IME: control chars, function/arrow keys, Ctrl and Option(Meta) combos.
@@ -823,6 +967,11 @@ fn build_menu(mtm: MainThreadMarker, app: &NSApplication, delegate: &AppDelegate
         menu_item(mtm, "Copy", sel!(copy:), "c"),
         menu_item(mtm, "Paste", sel!(paste:), "v"),
     ]);
+    add("Find", &[
+        menu_item(mtm, "Find…", sel!(startSearch:), "f"),
+        menu_item(mtm, "Find Next", sel!(findNext:), "g"),
+        menu_item(mtm, "Find Previous", sel!(findPrevious:), "G"),
+    ]);
     let tabs: Vec<_> = (1..=9).map(|n| {
         let i = targeted(&format!("Tab {n}"), sel!(selectTab:), &n.to_string());
         i.setTag(n);
@@ -910,7 +1059,7 @@ fn open_window(mtm: MainThreadMarker, mode: Open) {
         id, term: Term::new(cols, rows, SCROLLBACK), parser: vte::Parser::new(), pty, rend,
         window: window.clone(), _delegate: delegate, src,
         px: (w * scale, h * scale), scale, cell: (cw, ch), pad,
-        offset: 0, sel: None, anchor: None, scroll_acc: 0.0, mouse_btn: None,
+        offset: 0, search: None, sel: None, anchor: None, scroll_acc: 0.0, mouse_btn: None,
         last_draw: std::time::Instant::now(), draw_pending: false,
         autoscroll: 0, autoscroll_pending: false, drag_col: 0,
         marked: String::new(), preedit: Vec::new(), frames: 0, shrunk: false,
@@ -990,6 +1139,22 @@ extern "C" fn run_script_step(_: *mut c_void) {
         }
         // x = type `exit` into the key window's shell
         'x' => if let Some(id) = app.keyWindow().and_then(|w| win_id_of(&w)) { with_win(id, |w| w.send_input(b"exit\r")); },
+        // Search: f = open bar, H = type "hello", n/N = next/previous, E = close (Esc), S = print state.
+        'f' | 'H' | 'n' | 'N' | 'E' | 'S' => if let Some(id) = app.keyWindow().and_then(|w| win_id_of(&w)).or_else(|| WINS.with(|m| m.borrow().keys().next().copied())) {
+            with_win(id, |w| {
+                match action {
+                    'f' => w.start_search(),
+                    'H' => w.search_input("hello"),
+                    'n' => w.search_step(1),
+                    'N' => w.search_step(-1),
+                    'E' => w.close_search(),
+                    _ => {}
+                }
+                let bar: String = w.search_bar().iter().filter(|c| c.attrs & crate::term::WIDE_CONT == 0).map(|c| c.ch).collect();
+                let (q, n, cur) = w.search.as_ref().map(|s| (s.query.clone(), s.hits.len(), s.cur)).unwrap_or_default();
+                eprintln!("SEARCH {action}: query={q:?} hits={n} cur={cur} offset={} sel={} bar={bar:?}", w.offset, w.sel.is_some());
+            });
+        },
         'q' => app.terminate(None),
         d @ '1'..='9' => {
             // select tab N in the key window's group

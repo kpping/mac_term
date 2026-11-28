@@ -38,6 +38,9 @@ impl Cell {
     pub const BLANK: Cell = Cell { ch: ' ', ext: 0, attrs: 0, fg: Color::DEFAULT, bg: Color::DEFAULT };
 }
 
+/// A search hit: stable row id, first and last column (inclusive).
+pub type Hit = (u64, usize, usize);
+
 #[derive(Clone)]
 pub struct Row {
     pub cells: Vec<Cell>,
@@ -422,6 +425,38 @@ impl Term {
         self.cur_row = cursor_new.0 - start;
         self.cur_col = cursor_new.1.min(new_cols - 1);
         self.saved = Saved::default();
+    }
+
+    /// Case-insensitive substring search over scrollback and the screen (only the screen on the
+    /// alternate buffer). Hits are sorted by row then column and do not overlap. A match never
+    /// spans two rows, so a soft-wrapped line can hide a hit that straddles the wrap.
+    pub fn find_all(&self, query: &str) -> Vec<Hit> {
+        let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+        let mut hits = Vec::new();
+        if needle.is_empty() { return hits; }
+        let end = self.scrolled_total + self.rows as u64;
+        let first = if self.on_alt { self.scrolled_total } else { self.scrolled_total - self.scrollback.len() as u64 };
+        let mut hay: Vec<(char, usize, usize)> = Vec::new(); // (lowercased char, first col, last col)
+        for id in first..end {
+            let Some(row) = self.row_by_id(id) else { continue };
+            hay.clear();
+            for (col, cell) in row.iter().enumerate() {
+                if cell.attrs & (WIDE_CONT | WRAP_PAD) != 0 { continue; }
+                let last = col + usize::from(cell.attrs & WIDE != 0);
+                let chars = std::iter::once(cell.ch).chain(self.cluster(cell.ext).iter().copied());
+                for ch in chars.flat_map(char::to_lowercase) { hay.push((ch, col, last)); }
+            }
+            let mut i = 0;
+            while i + needle.len() <= hay.len() {
+                if hay[i..i + needle.len()].iter().zip(&needle).all(|(h, n)| h.0 == *n) {
+                    hits.push((id, hay[i].1, hay[i + needle.len() - 1].2));
+                    i += needle.len();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        hits
     }
 
     pub fn mark_all_dirty(&mut self) { for r in &mut self.grid { r.dirty = true; } }
@@ -1132,5 +1167,28 @@ mod tests {
         assert!(!t.at_prompt);
         t.resize(10, 8);
         assert_eq!(all_text(&t).trim_end(), "$ cat\n0123456789abcdefghijKLMNOP");
+    }
+
+    #[test]
+    fn find_is_case_insensitive_and_covers_scrollback() {
+        let mut t = Term::new(20, 3, 100);
+        feed(&mut t, "Hello World\r\nfoo\r\nbar\r\nHELLO again\r\nx");
+        let hits = t.find_all("hello");
+        assert_eq!(hits.len(), 2);
+        assert!(hits[0].0 < hits[1].0);
+        assert_eq!((hits[0].1, hits[0].2), (0, 4));
+        assert!(t.row_by_id(hits[0].0).is_some(), "hit in scrollback resolves");
+        assert!(t.find_all("").is_empty());
+        assert!(t.find_all("zzz").is_empty());
+    }
+
+    #[test]
+    fn find_columns_with_wide_chars_and_clusters() {
+        let mut t = Term::new(20, 3, 100);
+        feed(&mut t, "日本語 Thai ที่นี่ end");
+        assert_eq!(t.find_all("本語"), vec![(t.scrolled_total, 2, 5)]);
+        let h = t.find_all("ที่นี่");
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].1, 12);
     }
 }

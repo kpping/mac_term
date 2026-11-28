@@ -69,11 +69,19 @@ pub struct ViewParams<'a> {
     pub sel: Option<((u64, usize), (u64, usize))>,
     /// IME composition cells drawn at the cursor.
     pub preedit: &'a [Cell],
+    /// Search hits (sorted by row id, then column) and the index of the current one.
+    pub hits: &'a [Hit],
+    pub cur_hit: Option<usize>,
+    /// Search bar cells drawn right-aligned on the top row (empty = no search).
+    pub bar: &'a [Cell],
 }
 
 const SELECTION_BG: u32 = 0xb3d7ff;
 const BOLD_FG: u32 = 0xffffff;
 const SELECTION_FG: u32 = 0x000000;
+const MATCH_BG: u32 = 0xe6c84a;
+const MATCH_CUR_BG: u32 = 0xff9a3c;
+const MATCH_FG: u32 = 0x000000;
 
 /// Font + glyph atlas for one backing scale. Shared by every window on that scale, so a second
 /// window or tab costs no extra atlas memory.
@@ -247,11 +255,16 @@ impl Gpu {
         let src: &[Cell] = if l < sb { &term.scrollback[l] } else { &term.grid[l - sb].cells };
         let id = term.scrolled_total + row as u64 - vp.offset as u64;
         let overlay = vp.offset == 0 && row == term.cur_row && !vp.preedit.is_empty();
+        let lo = vp.hits.partition_point(|h| h.0 < id);
+        let row_hits = &vp.hits[lo..lo + vp.hits[lo..].iter().take_while(|h| h.0 == id).count()];
+        let bar_start = term.cols.saturating_sub(vp.bar.len());
         for c in 0..term.cols {
             let mut cell = src.get(c).copied().unwrap_or(Cell::BLANK);
             if overlay && c >= term.cur_col && c - term.cur_col < vp.preedit.len() {
                 cell = vp.preedit[c - term.cur_col];
             }
+            let in_bar = row == 0 && !vp.bar.is_empty() && c >= bar_start;
+            if in_bar { cell = vp.bar[c - bar_start]; }
             // iTerm "bright bold": bold ANSI 0-7 -> 8-15, bold default text -> white.
             let bold = cell.attrs & BOLD != 0;
             let mut fg = match cell.fg.0 >> 24 {
@@ -262,6 +275,10 @@ impl Gpu {
             let mut bg = self.resolve(cell.bg, self.default_bg);
             if cell.attrs & INVERSE != 0 { std::mem::swap(&mut fg, &mut bg); }
             if cursor == Some(c) { std::mem::swap(&mut fg, &mut bg); }
+            if let Some(k) = row_hits.iter().position(|h| !in_bar && c >= h.1 && c <= h.2) {
+                bg = if vp.cur_hit == Some(lo + k) { MATCH_CUR_BG } else { MATCH_BG };
+                fg = MATCH_FG;
+            }
             if vp.sel.is_some_and(|(s, e)| (id, c) >= s && (id, c) <= e) { bg = SELECTION_BG; fg = SELECTION_FG; }
             if cell.attrs & DIM != 0 {
                 fg = (((fg >> 16 & 255) * 6 / 10) << 16) | (((fg >> 8 & 255) * 6 / 10) << 8) | ((fg & 255) * 6 / 10);
@@ -302,7 +319,7 @@ impl Gpu {
             term.mark_all_dirty();
         }
         let cur = (term.cur_row, term.cur_col);
-        let show_cursor = term.cursor_visible && vp.offset == 0 && vp.preedit.is_empty();
+        let show_cursor = term.cursor_visible && vp.offset == 0 && vp.preedit.is_empty() && vp.bar.is_empty();
         if r.last_cursor != cur && r.last_cursor.0 < term.rows { term.grid[r.last_cursor.0].dirty = true; }
         if cur.0 < term.rows { term.grid[cur.0].dirty = true; }
         r.last_cursor = cur;

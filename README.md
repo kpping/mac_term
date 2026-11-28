@@ -20,6 +20,10 @@ rasterizes text with CoreText, and sleeps when nothing is happening.
   on resize. Your rc files are never modified: zsh starts through a wrapper `ZDOTDIR`, bash
   through `--rcfile`.
 - Mouse reporting (SGR), bracketed paste, text selection, copy and paste.
+- Find (Cmd+F): case-insensitive search over scrollback and the screen. Matches are highlighted
+  and the current one is orange. Return / Cmd+G step forward, Shift+Return / Cmd+Shift+G step
+  back, Esc closes and leaves the current match selected. A match never spans a soft-wrapped line
+  break.
 - Bright-bold (bold ANSI colors 0-7 use the bright variants), iTerm-style.
 - Shortened tab titles (`user@host:` removed, last two path parts kept).
 
