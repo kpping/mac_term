@@ -128,6 +128,21 @@ impl Font {
         let (cell_h, descent) = (self.cell_h, self.descent);
         let cv = &mut self.canvases[span - 1];
         cv.buf.fill(0);
+        if let Some((rects, alpha)) = block_element(text) {
+            // Block elements are drawn as exact cell fractions so they tile with no seams,
+            // regardless of the font's line gap (font glyphs leave gaps in the logo).
+            let (w, h) = (cv.w as f64, cell_h as f64);
+            unsafe {
+                CGContextSetGrayFillColor(cv.ctx, 1.0, alpha);
+                for (x0, y0, x1, y1) in rects {
+                    let (px0, px1) = ((x0 * w).round(), (x1 * w).round());
+                    let (py0, py1) = ((y0 * h).round(), (y1 * h).round());
+                    CGContextFillRect(cv.ctx, CGRect { x: px0, y: h - py1, w: px1 - px0, h: py1 - py0 });
+                }
+                CGContextSetGrayFillColor(cv.ctx, 1.0, 1.0);
+            }
+            return &cv.buf;
+        }
         unsafe {
             let s = CFStringCreateWithBytes(std::ptr::null(), text.as_ptr(), text.len() as isize, 0x0800_0100, 0);
             let keys = [kCTFontAttributeName, kCTForegroundColorFromContextAttributeName];
@@ -159,6 +174,41 @@ impl Font {
         // Bitmap memory row 0 is already the top row (CG flips for us).
         &cv.buf
     }
+}
+
+/// U+2580..U+259F as (x0, y0, x1, y1) fractions of the cell (y down) plus fill alpha.
+fn block_element(text: &str) -> Option<(Vec<(f64, f64, f64, f64)>, f64)> {
+    let mut it = text.chars();
+    let c = it.next()?;
+    if it.next().is_some() { return None; }
+    let n = (c as u32).checked_sub(0x2580)?;
+    const UL: (f64, f64, f64, f64) = (0.0, 0.0, 0.5, 0.5);
+    const UR: (f64, f64, f64, f64) = (0.5, 0.0, 1.0, 0.5);
+    const LL: (f64, f64, f64, f64) = (0.0, 0.5, 0.5, 1.0);
+    const LR: (f64, f64, f64, f64) = (0.5, 0.5, 1.0, 1.0);
+    let k = n as f64;
+    Some(match n {
+        0 => (vec![(0.0, 0.0, 1.0, 0.5)], 1.0),
+        1..=8 => (vec![(0.0, 1.0 - k / 8.0, 1.0, 1.0)], 1.0),
+        9..=15 => (vec![(0.0, 0.0, (16.0 - k) / 8.0, 1.0)], 1.0),
+        16 => (vec![(0.5, 0.0, 1.0, 1.0)], 1.0),
+        17 => (vec![(0.0, 0.0, 1.0, 1.0)], 0.25),
+        18 => (vec![(0.0, 0.0, 1.0, 1.0)], 0.5),
+        19 => (vec![(0.0, 0.0, 1.0, 1.0)], 0.75),
+        20 => (vec![(0.0, 0.0, 1.0, 0.125)], 1.0),
+        21 => (vec![(0.875, 0.0, 1.0, 1.0)], 1.0),
+        22 => (vec![LL], 1.0),
+        23 => (vec![LR], 1.0),
+        24 => (vec![UL], 1.0),
+        25 => (vec![UL, LL, LR], 1.0),
+        26 => (vec![UL, LR], 1.0),
+        27 => (vec![UL, UR, LL], 1.0),
+        28 => (vec![UL, UR, LR], 1.0),
+        29 => (vec![UR], 1.0),
+        30 => (vec![UR, LL], 1.0),
+        31 => (vec![UR, LL, LR], 1.0),
+        _ => return None,
+    })
 }
 
 #[allow(non_snake_case)]
