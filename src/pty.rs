@@ -109,10 +109,7 @@ impl Pty {
     pub fn foreground_job(&self) -> Option<String> {
         let pg = unsafe { libc::tcgetpgrp(self.fd) };
         if pg <= 0 || pg == self.pid { return None; }
-        let mut buf = [0u8; 256];
-        let n = unsafe { libc::proc_name(pg, buf.as_mut_ptr().cast(), buf.len() as u32) };
-        let name = if n > 0 { String::from_utf8_lossy(&buf[..n as usize]).into_owned() } else { String::new() };
-        Some(if name.is_empty() { "a process".to_string() } else { name })
+        Some(friendly_name(pg))
     }
 
     pub fn release_fd(&mut self) -> RawFd { self.owns_fd = false; self.fd }
@@ -120,6 +117,55 @@ impl Pty {
     pub fn resize(&self, cols: u16, rows: u16) {
         let ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
         unsafe { libc::ioctl(self.fd, libc::TIOCSWINSZ, &ws) };
+    }
+}
+
+/// A readable name for a process. The kernel's name is the executable's file name, which for
+/// versioned installs is useless ("2.1.332"): then use argv[0], then the install folder.
+fn friendly_name(pid: libc::pid_t) -> String {
+    let mut buf = [0u8; 256];
+    let n = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    let kernel = if n > 0 { String::from_utf8_lossy(&buf[..n as usize]).into_owned() } else { String::new() };
+    let (exec_path, argv0) = proc_args(pid).unwrap_or_default();
+    let base = |p: &str| p.rsplit('/').next().unwrap_or("").to_string();
+    let version_like = |s: &str| s.is_empty() || s.starts_with(|c: char| c.is_ascii_digit());
+    let mut name = kernel;
+    if version_like(&name) { name = base(&argv0); }
+    if version_like(&name) {
+        // .../claude/versions/2.1.332 -> "claude": the nearest folder that isn't just "versions".
+        name = exec_path.rsplit('/').skip(1).find(|d| !d.is_empty() && !d.eq_ignore_ascii_case("versions") && !d.eq_ignore_ascii_case("bin"))
+            .unwrap_or("").to_string();
+    }
+    pretty_name(&name)
+}
+
+/// Known programs get their product name.
+fn pretty_name(name: &str) -> String {
+    match name {
+        "" => "a process".to_string(),
+        "claude" => "Claude Code".to_string(),
+        n => n.to_string(),
+    }
+}
+
+/// (executable path, argv[0]) of a process, via KERN_PROCARGS2.
+fn proc_args(pid: libc::pid_t) -> Option<(String, String)> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut size = 0usize;
+    unsafe {
+        if libc::sysctl(mib.as_mut_ptr(), 3, std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0) != 0 || size < 8 { return None; }
+        let mut buf = vec![0u8; size];
+        if libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) != 0 { return None; }
+        buf.truncate(size);
+        // Layout: argc (i32), exec path, NUL padding, then argv[0], argv[1], ... each NUL-terminated.
+        let rest = &buf[4..];
+        let end = rest.iter().position(|&b| b == 0)?;
+        let exec = String::from_utf8_lossy(&rest[..end]).into_owned();
+        let after = &rest[end..];
+        let start = after.iter().position(|&b| b != 0)?;
+        let after = &after[start..];
+        let end = after.iter().position(|&b| b == 0).unwrap_or(after.len());
+        Some((exec, String::from_utf8_lossy(&after[..end]).into_owned()))
     }
 }
 
@@ -155,6 +201,34 @@ mod tests {
         assert_eq!(pty.foreground_job().as_deref(), Some("sleep"));
         pty.write_all(b"\x03").unwrap(); // Ctrl+C ends it; the shell is idle again
         wait(false);
+    }
+
+    #[test]
+    fn friendly_names() {
+        assert_eq!(pretty_name("claude"), "Claude Code");
+        assert_eq!(pretty_name("vim"), "vim");
+        assert_eq!(pretty_name(""), "a process");
+        // This test process: the kernel name is a real program name, not version-like.
+        let me = friendly_name(std::process::id() as libc::pid_t);
+        assert!(!me.is_empty() && !me.starts_with(|c: char| c.is_ascii_digit()), "{me}");
+        let (exec, argv0) = proc_args(std::process::id() as libc::pid_t).unwrap();
+        assert!(exec.starts_with('/') && !argv0.is_empty(), "{exec} {argv0}");
+    }
+
+    /// A versioned install path (".../claude/versions/2.1.332") must not be reported as "2.1.332".
+    #[test]
+    fn versioned_install_is_named_after_its_folder() {
+        let dir = std::env::temp_dir().join(format!("mterm-test-{}", std::process::id())).join("claude/versions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("2.1.332");
+        std::fs::copy("/bin/sleep", &exe).unwrap();
+        let _ = std::process::Command::new("codesign").args(["--force", "--sign", "-"]).arg(&exe).output();
+        let mut child = std::process::Command::new(&exe).arg("5").spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let name = friendly_name(child.id() as libc::pid_t);
+        let _ = child.kill();
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+        assert_eq!(name, "Claude Code");
     }
 
     /// Real shell on a real PTY: multilingual text must round-trip through the parser into the grid.
