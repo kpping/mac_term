@@ -310,6 +310,9 @@ impl Win {
             self.agent_unseen = true;
         }
         if state == AgentState::Working || state == AgentState::None { self.agent_unseen = false; }
+        if (self.agent == AgentState::Working) != (state == AgentState::Working) {
+            keep_awake_adjust(if state == AgentState::Working { 1 } else { -1 });
+        }
         self.agent = state;
         if before != (self.agent, self.agent_unseen) { self.update_agent_dot(); }
     }
@@ -834,7 +837,29 @@ impl Drop for Win {
         // SIGHUP from Pty::drop and is reaped automatically (SIGCHLD is ignored process-wide).
         self.pty.release_fd();
         unsafe { dispatch_source_cancel(self.src); dispatch_release(self.src); }
+        if self.agent == AgentState::Working { keep_awake_adjust(-1); }
     }
+}
+
+thread_local! {
+    /// (tabs whose Claude Code is working, the live "no idle sleep" activity token).
+    static KEEP_AWAKE: RefCell<(usize, Option<Retained<ProtocolObject<dyn objc2::runtime::NSObjectProtocol>>>)> = const { RefCell::new((0, None)) };
+}
+
+/// Stop the Mac from idle-sleeping while any tab's Claude Code is working, so long builds finish.
+/// The display may still sleep, and closing the lid still sleeps. No timers: it only reacts to
+/// the working/idle transitions already derived from the tab title.
+fn keep_awake_adjust(delta: isize) {
+    KEEP_AWAKE.with(|k| {
+        let mut k = k.borrow_mut();
+        k.0 = k.0.saturating_add_signed(delta);
+        if k.0 > 0 && k.1.is_none() {
+            let reason = NSString::from_str("Claude Code is working");
+            k.1 = Some(NSProcessInfo::processInfo().beginActivityWithOptions_reason(NSActivityOptions::IdleSystemSleepDisabled, &reason));
+        } else if k.0 == 0 {
+            if let Some(token) = k.1.take() { unsafe { NSProcessInfo::processInfo().endActivity(&token) }; }
+        }
+    });
 }
 
 fn sel_range(term: &Term, s: &Selection) -> (Pos, Pos) {
@@ -1171,6 +1196,8 @@ impl TermView {
                 st.send_input(&seq);
                 return true;
             }
+            // Shift+Return: ESC CR, the de-facto "insert newline" sequence (Claude Code etc.).
+            if shift && matches!(event.keyCode(), 36 | 76) { st.send_input(b"\x1b\r"); return true; }
             if let Some(seq) = special_key(first, app, shift) { st.send_input(seq); return true; }
             if ('\u{F700}'..='\u{F8FF}').contains(&first) { return true; } // unmapped function key: swallow
             if is_ctl_only(&s) { st.send_input(s.as_bytes()); return true; }
