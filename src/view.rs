@@ -526,6 +526,7 @@ impl Win {
     // ---- prompt navigation (Cmd+Up / Cmd+Down, needs shell integration marks) ----
     fn jump_prompt(&mut self, dir: i32) {
         if self.term.on_alt { return; }
+        self.sel = None; // navigating away from the selection (e.g. after copying it) drops it
         let sb = self.term.scrollback.len() as i64;
         let base = self.term.scrolled_total as i64 - sb;
         let top_id = (self.term.scrolled_total - self.offset as u64) as u64;
@@ -698,6 +699,9 @@ impl Win {
 
     fn mouse_down(&mut self, btn: u8, row: usize, col: usize, mods: NSEventModifierFlags, clicks: isize) {
         if self.reporting(mods) {
+            // The app owns the mouse; a selection made earlier (Cmd+Opt drag) would stay stuck on
+            // grid rows the app keeps redrawing in place, so a click drops it.
+            if self.sel.take().is_some() { self.dirty_redraw(); }
             self.mouse_btn = Some(btn);
             self.report(btn, false, false, mods, row, col);
             return;
