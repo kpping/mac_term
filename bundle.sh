@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# Build mterm.app (release). Usage: ./bundle.sh [--install] [--universal]
+# Build mTerm.app. Usage: ./bundle.sh [--install] [--universal] [--release] [--notarize]
+#   (default)   ad-hoc signature: runs on this Mac only
+#   --release   sign with the Developer ID certificate (hardened runtime + timestamp)
+#   --notarize  implies --release: submit to Apple, staple the ticket, write mTerm.zip
+# Overridable env: SIGN_IDENTITY (default: first "Developer ID Application" in the keychain),
+#                  NOTARY_PROFILE (default: mterm-notary, created with `notarytool store-credentials`).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -53,8 +58,33 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# Ad-hoc signature: enough to run on this Mac (no Developer ID / notarization).
-codesign --force --sign - "$APP"
+NOTARIZE=0; RELEASE=0
+[[ " $* " == *" --notarize "* ]] && NOTARIZE=1 && RELEASE=1
+[[ " $* " == *" --release "* ]] && RELEASE=1
+
+if [[ $RELEASE == 1 ]]; then
+    IDENTITY=${SIGN_IDENTITY:-$(security find-identity -v -p codesigning \
+        | sed -n 's/.*"\(Developer ID Application:.*\)".*/\1/p' | head -1)}
+    [[ -n "$IDENTITY" ]] || { echo "No Developer ID Application identity found" >&2; exit 1; }
+    codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
+    codesign --verify --strict --verbose=2 "$APP"
+    echo "Signed with: $IDENTITY"
+else
+    # Ad-hoc signature: enough to run on this Mac (no Developer ID / notarization).
+    codesign --force --sign - "$APP"
+fi
+
+if [[ $NOTARIZE == 1 ]]; then
+    PROFILE=${NOTARY_PROFILE:-mterm-notary}
+    ZIP="$DISPLAY.zip"
+    ditto -c -k --keepParent "$APP" "$ZIP"
+    xcrun notarytool submit "$ZIP" --keychain-profile "$PROFILE" --wait
+    xcrun stapler staple "$APP"
+    xcrun stapler validate "$APP"
+    spctl --assess --type execute --verbose=2 "$APP"
+    rm -f "$ZIP"; ditto -c -k --keepParent "$APP" "$ZIP"   # re-zip with the stapled ticket
+    echo "Notarized: $ZIP"
+fi
 echo "Built $APP"
 
 if [[ " $* " == *" --install "* ]]; then
