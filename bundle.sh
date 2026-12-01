@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build mTerm.app. Usage: ./bundle.sh [--install] [--universal] [--release] [--notarize]
+# Build mTerm.app. Usage: ./bundle.sh [--install] [--release] [--notarize]
 #   (default)   ad-hoc signature: runs on this Mac only
 #   --release   sign with the Developer ID certificate (hardened runtime + timestamp)
 #   --notarize  implies --release: submit to Apple, staple the ticket, write mTerm.zip
@@ -15,17 +15,8 @@ VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
 # Build number = commit count, so every commit gets a distinct, increasing number (shown in About).
 export MTERM_BUILD=$(git rev-list --count HEAD 2>/dev/null || echo 0)
 
-if [[ " $* " == *" --universal "* ]]; then
-    rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null
-    cargo build --release --target aarch64-apple-darwin
-    cargo build --release --target x86_64-apple-darwin
-    BIN=$(mktemp)
-    lipo -create -output "$BIN" \
-        target/aarch64-apple-darwin/release/$NAME target/x86_64-apple-darwin/release/$NAME
-else
-    cargo build --release
-    BIN=target/release/$NAME
-fi
+cargo build --release
+BIN=target/release/$NAME
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
