@@ -639,6 +639,26 @@ impl Term {
         self.grid[row].dirty = true;
     }
 
+    /// SARA AM (U+0E33) is nikhahit + sara aa. As one glyph its ring hangs left of the cell and is
+    /// clipped, so after a Thai consonant draw it as the compatibility decomposition: the ring
+    /// (U+0E4D, below any tone mark) joins the consonant's cell and U+0E32 takes the next cell.
+    fn split_sara_am(&mut self) -> bool {
+        if self.cur_col == 0 || self.wrap_pending { return false; }
+        let (row, col) = (self.cur_row, self.cur_col - 1);
+        let cell = self.grid[row].cells[col];
+        if !('\u{0E01}'..='\u{0E2E}').contains(&cell.ch) || cell.attrs & (WIDE | WIDE_CONT) != 0 { return false; }
+        let mut cluster: Vec<char> = self.cluster(cell.ext).to_vec();
+        if cluster.len() >= 7 || cluster.contains(&'\u{0E4D}') { return false; }
+        let at = cluster.iter().position(|c| ('\u{0E48}'..='\u{0E4B}').contains(c)).unwrap_or(cluster.len());
+        cluster.insert(at, '\u{0E4D}');
+        let ext = self.intern(cluster);
+        self.grid[row].cells[col].ext = ext;
+        self.grid[row].dirty = true;
+        self.put('\u{0E32}', 1);
+        self.last_printed = Some('\u{0E32}');
+        true
+    }
+
     fn sgr(&mut self, params: &Params) {
         let flat: Vec<u16> = params.iter().flat_map(|p| p.iter().copied()).collect();
         if flat.is_empty() { self.attrs = 0; self.fg = Color::DEFAULT; self.bg = Color::DEFAULT; return; }
@@ -780,6 +800,7 @@ fn arg(params: &Params, n: usize, default: usize) -> usize {
 
 impl Perform for Term {
     fn print(&mut self, c: char) {
+        if c == '\u{0E33}' && self.split_sara_am() { return; }
         match c.width() {
             Some(0) | None => self.attach_combining(c),
             Some(w) => { self.put(c, w); self.last_printed = Some(c); }
@@ -1215,6 +1236,20 @@ mod tests {
         feed(&mut t, "hi\r\nyo");
         assert_eq!(line(&t, 0), "hi");
         assert_eq!(line(&t, 1), "yo");
+    }
+
+    #[test]
+    fn sara_am_splits_into_ring_and_sara_aa() {
+        let mut t = Term::new(10, 2, 0);
+        feed(&mut t, "น\u{0E49}\u{0E33}x");
+        let c = &t.grid[0].cells;
+        assert_eq!(t.cluster(c[0].ext), &['\u{0E4D}', '\u{0E49}']); // ring below the tone mark
+        assert_eq!(c[1].ch, '\u{0E32}');
+        assert_eq!(c[2].ch, 'x');
+        // Not after a consonant: stays a single SARA AM cell.
+        let mut t = Term::new(10, 2, 0);
+        feed(&mut t, "a\u{0E33}");
+        assert_eq!(t.grid[0].cells[1].ch, '\u{0E33}');
     }
 
     #[test]
