@@ -100,6 +100,13 @@ pub struct Term {
     pub cursor_visible: bool,
     pub app_cursor: bool,
     pub bracketed_paste: bool,
+    /// DECSET 1004: the program wants `CSI I` / `CSI O` when the window gains or loses focus.
+    pub focus_events: bool,
+    /// DECSET 2026: when the program began a synchronized update; the view holds back redraws
+    /// until it ends (or a timeout passes, so a program that never ends it can't freeze the screen).
+    pub sync_since: Option<std::time::Instant>,
+    /// Working directory the shell reported with OSC 7 (local host only).
+    pub cwd: Option<std::path::PathBuf>,
     pub mouse: MouseMode,
     pub mouse_sgr: bool,
     pub autowrap: bool,
@@ -141,7 +148,7 @@ impl Term {
             top: 0, bot: rows - 1,
             tabs: vec![false; cols],
             on_alt: false, cursor_visible: true, app_cursor: false,
-            bracketed_paste: false, mouse: MouseMode::Off, mouse_sgr: false,
+            bracketed_paste: false, focus_events: false, sync_since: None, cwd: None, mouse: MouseMode::Off, mouse_sgr: false,
             autowrap: true, origin: false,
             title: None, title_dirty: false, clipboard: None, cursor_override: None,
             reply: Vec::new(), at_prompt: false, prompt_start: 0, prompts: Vec::new(), integrated: false,
@@ -693,7 +700,9 @@ impl Term {
                 1002 => self.mouse = if on { MouseMode::Drag } else { MouseMode::Off },
                 1003 => self.mouse = if on { MouseMode::Motion } else { MouseMode::Off },
                 1006 => self.mouse_sgr = on,
+                1004 => self.focus_events = on,
                 2004 => self.bracketed_paste = on,
+                2026 => self.sync_since = if on { Some(std::time::Instant::now()) } else { None },
                 47 | 1047 => self.switch_alt(on, false),
                 1048 => if on { self.saved = self.save_cursor() } else { self.restore_cursor(self.saved) },
                 1049 => self.switch_alt(on, true),
@@ -805,6 +814,34 @@ impl Perform for Term {
             };
             return;
         }
+        if inter == b"?$" && action == 'p' {
+            // DECRQM: report whether a private mode is set (1), reset (2) or unknown (0).
+            let ps = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(0);
+            let on = match ps {
+                1 => Some(self.app_cursor), 6 => Some(self.origin), 7 => Some(self.autowrap),
+                25 => Some(self.cursor_visible),
+                47 | 1047 | 1049 => Some(self.on_alt),
+                1000 => Some(self.mouse == MouseMode::Press), 1002 => Some(self.mouse == MouseMode::Drag),
+                1003 => Some(self.mouse == MouseMode::Motion), 1004 => Some(self.focus_events),
+                1006 => Some(self.mouse_sgr), 2004 => Some(self.bracketed_paste),
+                2026 => Some(self.sync_since.is_some()),
+                _ => None,
+            };
+            let v = match on { Some(true) => 1, Some(false) => 2, None => 0 };
+            self.reply.extend_from_slice(format!("\x1b[?{ps};{v}$y").as_bytes());
+            return;
+        }
+        if inter == b">" {
+            match action {
+                // DA2: terminal type 1 (VT220-class), firmware 10, no ROM cartridge.
+                'c' => self.reply.extend_from_slice(b"\x1b[>1;10;0c"),
+                // XTVERSION (CSI > 0 q).
+                'q' => self.reply.extend_from_slice(
+                    format!("\x1bP>|mTerm {}\x1b\\", env!("CARGO_PKG_VERSION")).as_bytes()),
+                _ => {}
+            }
+            return;
+        }
         if !inter.is_empty() && !private {
             return; // e.g. CSI SP q (cursor style) — ignored in v1
         }
@@ -904,7 +941,45 @@ impl Perform for Term {
         }
     }
 
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bell: bool) {
+    fn osc_dispatch(&mut self, params: &[&[u8]], bell: bool) {
+        match params.first().map(|p| &p[..]) {
+            // Dynamic colors: 10 foreground, 11 background, 12 cursor. Only queries ("?") are
+            // answered; the colors are the configured ones. Several values may follow (10;?;?).
+            Some(b"10" | b"11" | b"12") => {
+                let base = if params[0] == b"10" { 10 } else if params[0] == b"11" { 11 } else { 12 };
+                let cfg = crate::config::get();
+                for (i, p) in params[1..].iter().enumerate() {
+                    if *p != b"?" { continue; }
+                    let rgb = match base + i {
+                        10 => cfg.foreground,
+                        11 => cfg.background,
+                        12 => cfg.cursor_color.unwrap_or(cfg.foreground),
+                        _ => continue,
+                    };
+                    self.reply_osc(&format!("{};{}", base + i, xterm_rgb(rgb)), bell);
+                }
+                return;
+            }
+            // Palette query: 4 ; index ; ? [; index ; ?]...
+            Some(b"4") => {
+                let pal = crate::gpu::build_palette();
+                for pair in params[1..].chunks(2) {
+                    let (Some(i), Some(q)) = (pair.first(), pair.get(1)) else { break };
+                    let idx = std::str::from_utf8(i).ok().and_then(|v| v.parse::<usize>().ok());
+                    if *q == b"?" {
+                        if let Some(idx) = idx.filter(|&i| i < 256) {
+                            self.reply_osc(&format!("4;{idx};{}", xterm_rgb(pal[idx])), bell);
+                        }
+                    }
+                }
+                return;
+            }
+            Some(b"7") => {
+                if let Some(path) = params.get(1).and_then(|u| parse_osc7(u)) { self.cwd = Some(path); }
+                return;
+            }
+            _ => {}
+        }
         if params.first() == Some(&&b"133"[..]) {
             // Semantic prompt marks: A = prompt start, B = input start, C = command output
             // start, D = command finished.
@@ -938,6 +1013,48 @@ impl Perform for Term {
     }
 }
 
+impl Term {
+    /// Queue an OSC reply, ended the way the query was (BEL or ST).
+    fn reply_osc(&mut self, body: &str, bell: bool) {
+        self.reply.extend_from_slice(b"\x1b]");
+        self.reply.extend_from_slice(body.as_bytes());
+        self.reply.extend_from_slice(if bell { b"\x07" } else { b"\x1b\\" });
+    }
+}
+
+/// `0xRRGGBB` as xterm's `rgb:rrrr/gggg/bbbb` (16 bits per channel).
+fn xterm_rgb(c: u32) -> String {
+    let ch = |v: u32| (v & 255) * 257;
+    format!("rgb:{:04x}/{:04x}/{:04x}", ch(c >> 16), ch(c >> 8), ch(c))
+}
+
+/// The local path from an OSC 7 `file://host/path` URI. Other hosts (an ssh session) give a path
+/// that doesn't exist here, so they are ignored.
+fn parse_osc7(uri: &[u8]) -> Option<std::path::PathBuf> {
+    let rest = uri.strip_prefix(b"file://")?;
+    let slash = rest.iter().position(|&b| b == b'/')?;
+    let (host, path) = rest.split_at(slash);
+    if !host.is_empty() && !host.eq_ignore_ascii_case(b"localhost") {
+        let mut buf = [0u8; 256];
+        let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } == 0;
+        let local = buf.split(|&b| b == 0).next().unwrap_or(&[]);
+        let short = local.split(|&b| b == b'.').next().unwrap_or(&[]);
+        if !ok || !(host.eq_ignore_ascii_case(local) || host.eq_ignore_ascii_case(short)) { return None; }
+    }
+    let mut out = Vec::with_capacity(path.len());
+    let mut i = 0;
+    while i < path.len() {
+        if path[i] == b'%' && i + 2 < path.len() {
+            if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&path[i + 1..i + 3]).ok()?, 16) {
+                out.push(v); i += 3; continue;
+            }
+        }
+        out.push(path[i]); i += 1;
+    }
+    if out.contains(&0) { return None; }
+    Some(std::path::PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(out)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -952,6 +1069,54 @@ mod tests {
             s.extend(t.cluster(c.ext));
             s
         }).collect::<String>().trim_end().to_string()
+    }
+
+    #[test]
+    fn focus_and_sync_modes_and_decrqm() {
+        let mut t = Term::new(20, 4, 100);
+        feed(&mut t, "\x1b[?1004h\x1b[?2026h");
+        assert!(t.focus_events && t.sync_since.is_some());
+        feed(&mut t, "\x1b[?1004$p\x1b[?2026$p\x1b[?9999$p");
+        assert_eq!(String::from_utf8_lossy(&t.reply), "\x1b[?1004;1$y\x1b[?2026;1$y\x1b[?9999;0$y");
+        t.reply.clear();
+        feed(&mut t, "\x1b[?1004l\x1b[?2026l\x1b[?2026$p");
+        assert!(!t.focus_events && t.sync_since.is_none());
+        assert_eq!(String::from_utf8_lossy(&t.reply), "\x1b[?2026;2$y");
+    }
+
+    #[test]
+    fn da2_and_xtversion_reply() {
+        let mut t = Term::new(20, 4, 100);
+        feed(&mut t, "\x1b[>c\x1b[>0q");
+        let r = String::from_utf8_lossy(&t.reply).into_owned();
+        assert!(r.starts_with("\x1b[>1;10;0c\x1bP>|mTerm ") && r.ends_with("\x1b\\"), "{r:?}");
+    }
+
+    #[test]
+    fn color_queries_answer_with_the_configured_colors() {
+        let mut t = Term::new(20, 4, 100);
+        let cfg = crate::config::get();
+        feed(&mut t, "\x1b]11;?\x07");
+        assert_eq!(String::from_utf8_lossy(&t.reply), format!("\x1b]11;{}\x07", xterm_rgb(cfg.background)));
+        t.reply.clear();
+        feed(&mut t, "\x1b]10;?\x1b\\\x1b]4;1;?\x07");
+        let r = String::from_utf8_lossy(&t.reply).into_owned();
+        assert!(r.starts_with(&format!("\x1b]10;{}\x1b\\", xterm_rgb(cfg.foreground))), "{r:?}");
+        assert!(r.ends_with(&format!("\x1b]4;1;{}\x07", xterm_rgb(cfg.ansi[1]))), "{r:?}");
+        assert_eq!(xterm_rgb(0xff8000), "rgb:ffff/8080/0000");
+    }
+
+    #[test]
+    fn osc7_sets_the_local_cwd_only() {
+        let mut t = Term::new(20, 4, 100);
+        feed(&mut t, "\x1b]7;file://localhost/Users/me/my%20dir\x07");
+        assert_eq!(t.cwd.as_deref(), Some(std::path::Path::new("/Users/me/my dir")));
+        feed(&mut t, "\x1b]7;file:///tmp\x07");
+        assert_eq!(t.cwd.as_deref(), Some(std::path::Path::new("/tmp")));
+        feed(&mut t, "\x1b]7;file://some.remote.example/home/x\x07");
+        assert_eq!(t.cwd.as_deref(), Some(std::path::Path::new("/tmp")), "remote host ignored");
+        feed(&mut t, "\x1b]7;not-a-uri\x07");
+        assert_eq!(t.cwd.as_deref(), Some(std::path::Path::new("/tmp")));
     }
 
     #[test]

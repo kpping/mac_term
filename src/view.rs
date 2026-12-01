@@ -23,6 +23,8 @@ const OSC52_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 /// Half-period of a blinking cursor.
 const BLINK_MS: i64 = 530;
 const MIN_FRAME: std::time::Duration = std::time::Duration::from_millis(8);
+/// How long a synchronized update (DECSET 2026) may hold back drawing before we show the screen anyway.
+const SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
 /// Drag auto-scroll tick (only runs while the mouse is held outside the text area).
 const AUTOSCROLL_TICK_MS: i64 = 50;
 const NOT_FOUND: usize = isize::MAX as usize;
@@ -79,6 +81,8 @@ struct Win {
     /// When the user last sent input to the shell. OSC 52 writes are honored only shortly after.
     last_input: Option<std::time::Instant>,
     draw_pending: bool,
+    /// A timer is waiting for the end of a synchronized update (see `SYNC_TIMEOUT`).
+    sync_wait: bool,
     /// Blink phase of the cursor, and whether a blink timer is already scheduled.
     blink_on: bool,
     blink_pending: bool,
@@ -255,6 +259,10 @@ extern "C" fn on_show_retry(ctx: *mut c_void) {
     });
 }
 
+extern "C" fn on_sync_deadline(ctx: *mut c_void) {
+    with_win(ctx as u64, |st| { st.sync_wait = false; st.request_redraw(); });
+}
+
 extern "C" fn on_deferred_draw(ctx: *mut c_void) {
     with_win(ctx as u64, |st| { st.draw_pending = false; st.redraw(); });
 }
@@ -291,9 +299,42 @@ fn special_key(c: char, app_cursor: bool, shift: bool) -> Option<&'static [u8]> 
     })
 }
 
+/// xterm's modifier parameter for `CSI 1;m X` / `CSI n;m ~`: 1 + shift(1) + alt(2) + ctrl(4).
+fn modifier_param(shift: bool, alt: bool, ctrl: bool) -> u8 {
+    1 + shift as u8 + 2 * alt as u8 + 4 * ctrl as u8
+}
+
+/// The xterm sequence for a function/arrow key held with Shift, Option or Control.
+/// `m` comes from `modifier_param` and is above 1; Shift+Tab is handled by `special_key`.
+fn modified_key(c: char, m: u8) -> Option<Vec<u8>> {
+    let ss = |fin: char| format!("\x1b[1;{m}{fin}");
+    let tilde = |n: u8| format!("\x1b[{n};{m}~");
+    Some(match c {
+        '\u{F700}' => ss('A'), '\u{F701}' => ss('B'), '\u{F703}' => ss('C'), '\u{F702}' => ss('D'),
+        '\u{F729}' => ss('H'), '\u{F72B}' => ss('F'),
+        '\u{F728}' => tilde(3), '\u{F72C}' => tilde(5), '\u{F72D}' => tilde(6),
+        '\u{F704}' => ss('P'), '\u{F705}' => ss('Q'), '\u{F706}' => ss('R'), '\u{F707}' => ss('S'),
+        '\u{F708}' => tilde(15), '\u{F709}' => tilde(17), '\u{F70A}' => tilde(18), '\u{F70B}' => tilde(19),
+        '\u{F70C}' => tilde(20), '\u{F70D}' => tilde(21), '\u{F70E}' => tilde(23), '\u{F70F}' => tilde(24),
+        _ => return None,
+    }.into_bytes())
+}
+
 impl Win {
     /// Redraw now, or coalesce into one deferred frame if we drew very recently.
     fn request_redraw(&mut self) {
+        // Synchronized update: the program is mid-frame, so keep showing the last complete one.
+        if let Some(t) = self.term.sync_since {
+            if t.elapsed() < SYNC_TIMEOUT {
+                if !self.sync_wait {
+                    self.sync_wait = true;
+                    let wait = (SYNC_TIMEOUT - t.elapsed()).as_nanos() as i64;
+                    unsafe { dispatch_after_f(dispatch_time(0, wait), &_dispatch_main_q, self.id as *mut c_void, on_sync_deadline); }
+                }
+                return;
+            }
+            self.term.sync_since = None; // the program never ended it
+        }
         let since = self.last_draw.elapsed();
         if since >= MIN_FRAME { self.redraw(); return; }
         if self.draw_pending { return; }
@@ -939,7 +980,18 @@ define_class!(
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
             let mods = event.modifierFlags();
-            if mods.contains(NSEventModifierFlags::Command) { return; } // menu shortcuts only
+            if mods.contains(NSEventModifierFlags::Command) {
+                // Menu shortcuts were already tried. What is left: line editing, as in iTerm2.
+                let plain = !mods.intersects(NSEventModifierFlags::Shift | NSEventModifierFlags::Option | NSEventModifierFlags::Control);
+                let seq: Option<&[u8]> = match event.keyCode() {
+                    123 if plain => Some(b"\x01"), // Cmd+Left: start of line (Ctrl+A)
+                    124 if plain => Some(b"\x05"), // Cmd+Right: end of line (Ctrl+E)
+                    51 if plain => Some(b"\x15"),  // Cmd+Backspace: kill line (Ctrl+U)
+                    _ => None,
+                };
+                if let Some(seq) = seq { self.with(|st| st.send_input(seq)); }
+                return;
+            }
             let composing = self.with(|st| !st.marked.is_empty()).unwrap_or(false);
             if self.with(|st| st.search.is_some()).unwrap_or(false) {
                 if !composing && self.handle_search_key(event, mods) { return; }
@@ -1200,6 +1252,13 @@ impl TermView {
                 st.send_input(&seq);
                 return true;
             }
+            // Shift/Option/Control with arrows, Home/End, Delete, Page keys and F-keys.
+            let m = modifier_param(shift, opt, mods.contains(NSEventModifierFlags::Control));
+            if m > 1 {
+                if let Some(seq) = modified_key(first, m) { st.send_input(&seq); return true; }
+            }
+            // Ctrl+Backspace is ^H (xterm), distinct from plain Backspace (^?).
+            if event.keyCode() == 51 && mods.contains(NSEventModifierFlags::Control) { st.send_input(b"\x08"); return true; }
             // Shift+Return: ESC CR, the de-facto "insert newline" sequence (Claude Code etc.).
             if shift && matches!(event.keyCode(), 36 | 76) { st.send_input(b"\x1b\r"); return true; }
             if let Some(seq) = special_key(first, app, shift) { st.send_input(seq); return true; }
@@ -1249,6 +1308,7 @@ define_class!(
         fn window_became_key(&self, _n: &NSNotification) {
             with_win(self.ivars().get(), |w| {
                 w.blink_on = true;
+                if w.term.focus_events { let _ = w.pty.write_all(b"\x1b[I"); }
                 if w.agent_unseen { w.agent_unseen = false; w.update_agent_dot(); }
                 w.redraw_on_show();
             });
@@ -1257,7 +1317,11 @@ define_class!(
 
         #[unsafe(method(windowDidResignKey:))]
         fn window_resigned_key(&self, _n: &NSNotification) {
-            with_win(self.ivars().get(), |w| { w.blink_on = true; w.redraw(); });
+            with_win(self.ivars().get(), |w| {
+                w.blink_on = true;
+                if w.term.focus_events { let _ = w.pty.write_all(b"\x1b[O"); }
+                w.redraw();
+            });
         }
 
         #[unsafe(method(windowDidChangeOcclusionState:))]
@@ -1447,7 +1511,10 @@ fn open_window(mtm: MainThreadMarker, mode: Open) {
     // window, else any terminal window (e.g. New Tab from the Dock while another app is frontmost).
     let key = reference_window(&app);
     // A new shell starts where the current one is.
-    let cwd = key.as_ref().and_then(|w| win_id_of(w)).and_then(|id| with_win(id, |w| w.pty.cwd()).flatten());
+    let cwd = key.as_ref().and_then(|w| win_id_of(w)).and_then(|id| with_win(id, |w| {
+        // The shell's own OSC 7 report wins (it follows `cd` inside subshells too); else ask the OS.
+        w.term.cwd.clone().filter(|p| p.is_dir()).or_else(|| w.pty.cwd())
+    }).flatten());
 
     let id = NEXT_ID.with(|n| { let v = n.get(); n.set(v + 1); v });
     let scale = key.as_ref().map(|w| w.backingScaleFactor())
@@ -1510,7 +1577,7 @@ fn open_window(mtm: MainThreadMarker, mode: Open) {
         window: window.clone(), _delegate: delegate, src,
         px: (w * scale, h * scale), scale, cell: (cw, ch), pad,
         offset: 0, font_pt: crate::config::get().font_size, drawn: (0, 0), search: None, sel: None, anchor: None, rect_drag: false, scroll_acc: 0.0, mouse_btn: None,
-        last_draw: std::time::Instant::now(), last_input: None, draw_pending: false, blink_on: true, blink_pending: false, agent: AgentState::None, agent_unseen: false, tab_number: None,
+        last_draw: std::time::Instant::now(), last_input: None, draw_pending: false, sync_wait: false, blink_on: true, blink_pending: false, agent: AgentState::None, agent_unseen: false, tab_number: None,
         autoscroll: 0, autoscroll_pending: false, drag_col: 0,
         marked: String::new(), preedit: Vec::new(), frames: 0, shrunk: false,
     }));
@@ -1645,6 +1712,27 @@ pub fn run() {
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
     app.run();
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::{modified_key, modifier_param};
+    fn k(c: char, shift: bool, alt: bool, ctrl: bool) -> String {
+        String::from_utf8(modified_key(c, modifier_param(shift, alt, ctrl)).unwrap()).unwrap()
+    }
+    #[test]
+    fn modifier_sequences_match_xterm() {
+        assert_eq!(k('\u{F703}', false, false, true), "\x1b[1;5C"); // Ctrl+Right
+        assert_eq!(k('\u{F702}', true, false, false), "\x1b[1;2D"); // Shift+Left
+        assert_eq!(k('\u{F700}', false, true, false), "\x1b[1;3A"); // Option+Up
+        assert_eq!(k('\u{F701}', true, true, true), "\x1b[1;8B");   // Shift+Option+Ctrl+Down
+        assert_eq!(k('\u{F729}', true, false, false), "\x1b[1;2H"); // Shift+Home
+        assert_eq!(k('\u{F72B}', false, false, true), "\x1b[1;5F"); // Ctrl+End
+        assert_eq!(k('\u{F728}', false, false, true), "\x1b[3;5~"); // Ctrl+Delete
+        assert_eq!(k('\u{F704}', true, false, false), "\x1b[1;2P"); // Shift+F1
+        assert_eq!(k('\u{F70F}', false, false, true), "\x1b[24;5~"); // Ctrl+F12
+        assert!(modified_key('a', 5).is_none());
+    }
 }
 
 #[cfg(test)]

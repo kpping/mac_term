@@ -24,8 +24,25 @@ fi
 _MTERM_BASH_INTEGRATED=1
 _mterm_first=1
 
+# OSC 7: tell the terminal the working directory (file://host/path, percent-encoded), so a new tab
+# opens here. Only sent when it changed.
+_mterm_osc7() {
+  [[ $PWD == "${_mterm_cwd-}" ]] && return
+  _mterm_cwd=$PWD
+  local LC_ALL=C c out= i
+  for (( i = 0; i < ${#PWD}; i++ )); do
+    c=${PWD:i:1}
+    case $c in
+      [a-zA-Z0-9/._~-]) out+=$c ;;
+      *) builtin printf -v c '%02X' "'$c"; out+="%${c: -2}" ;; # bytes >127 sign-extend; keep the low byte
+    esac
+  done
+  builtin printf '\e]7;file://%s%s\a' "${HOSTNAME-}" "$out"
+}
+
 _mterm_prompt() {
   local _r=$?
+  _mterm_osc7
   [[ -z $_mterm_first ]] && builtin printf '\e]133;D\a'
   _mterm_first=
   # Mark A is printed here, just before bash draws the prompt, instead of being embedded in PS1:

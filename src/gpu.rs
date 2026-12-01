@@ -123,7 +123,7 @@ pub struct Renderer {
     built_for: Option<(usize, u64)>,
 }
 
-fn build_palette() -> [u32; 256] {
+pub fn build_palette() -> [u32; 256] {
     let mut p = [0u32; 256];
     p[..16].copy_from_slice(&crate::config::get().ansi);
     let lvl = [0, 95, 135, 175, 215, 255u32];

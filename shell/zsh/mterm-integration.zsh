@@ -6,7 +6,25 @@
 typeset -g _MTERM_ZSH_INTEGRATED=1
 typeset -g _mterm_ran=
 
+# OSC 7: tell the terminal the working directory (file://host/path, percent-encoded), so a new tab
+# opens here. Only sent when it changed.
+typeset -g _mterm_cwd=
+_mterm_osc7() {
+  [[ $PWD == $_mterm_cwd ]] && return
+  _mterm_cwd=$PWD
+  local LC_ALL=C c hex out= i
+  for (( i = 1; i <= ${#PWD}; i++ )); do
+    c=${PWD[i]}
+    case $c in
+      [a-zA-Z0-9/._~-]) out+=$c ;;
+      *) builtin printf -v hex '%%%02X' "'$c"; out+=$hex ;;
+    esac
+  done
+  builtin print -rn -- $'\e]7;file://'$HOST$out$'\a'
+}
+
 _mterm_precmd() {
+  _mterm_osc7
   [[ -n $_mterm_ran ]] && builtin print -rn -- $'\e]133;D\a'
   _mterm_ran=
   # Wrap the prompt (idempotent, so themes that rebuild PS1 every time are fine).

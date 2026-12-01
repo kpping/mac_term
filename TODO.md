@@ -5,13 +5,26 @@ implement.
 
 ## Modified keys
 
-- [ ] Ctrl/Shift/Cmd + arrows: send xterm modifier sequences (`ESC[1;5C`, `ESC[1;2C`, ...).
+- [x] Ctrl/Shift/Cmd + arrows: send xterm modifier sequences (`ESC[1;5C`, `ESC[1;2C`, ...).
       Today `special_key` drops the modifier, so word-jump in vim/tmux/readline doesn't work.
-- [ ] Cmd+Left / Cmd+Right: line start / end (Home / End). Cmd keys currently return early to the menu.
-- [ ] Cmd+Backspace: kill line (`Ctrl+U`).
-- [ ] Ctrl+Backspace, Shift+Home/End, modified F-keys, Ctrl+Tab: encode the modifiers.
+- [x] Cmd+Left / Cmd+Right: line start / end (Home / End). Cmd keys currently return early to the menu.
+- [x] Cmd+Backspace: kill line (`Ctrl+U`).
+- [x] Ctrl+Backspace, Shift+Home/End and modified F-keys are encoded. [ ] Ctrl+Tab is still left to AppKit tab switching.
 - [ ] Decide on the kitty keyboard protocol (CSI u) for Ctrl+Enter, Ctrl+Shift+letters, etc.
 - [x] Shift+Enter sends `ESC CR` (newline in Claude Code). Revisit if the CSI u work lands.
+
+## Protocol gaps (apps misbehave without these)
+
+Found by comparing with iTerm2, Alacritty, Ghostty, kitty and WezTerm. Roughly in priority order.
+
+- [ ] Bell (BEL): sound, visual flash or dock bounce, configurable.
+- [x] Focus reporting (DECSET 1004), used by vim and tmux.
+- [x] OSC 10/11/12 and OSC 4 color queries (nvim, bat and delta detect dark/light from these).
+- [x] DA2, XTVERSION and DECRQM replies (only DA1 answers today).
+- [x] Synchronized output (DECSET 2026) to avoid flicker and tearing in TUIs.
+- [ ] OSC 8 hyperlinks (see Cmd+click under Features).
+- [ ] Underline styles and color (SGR 4:2/4:3/4:4/4:5, 58/59), blink (SGR 5) and conceal (SGR 8).
+- [x] OSC 7 current working directory.
 
 ## Features
 
@@ -22,3 +35,10 @@ implement.
 - [ ] Inline images (imgcat / sixel / kitty graphics).
 - [ ] Profiles and a settings UI.
 - [ ] Hotkey window, triggers, paste history, instant replay, tmux `-CC` integration.
+- [ ] Background opacity / blur, native fullscreen.
+- [ ] Session restore, tab drag/reorder and move tab to a new window.
+- [ ] Ligatures (optional).
+- [ ] Secure Keyboard Entry, and OSC 9/777 desktop notifications for long-running commands.
+- [ ] Scrollbar.
+- [ ] Reload the config without a restart.
+- [ ] Check Nerd Font / powerline symbol fallback.
