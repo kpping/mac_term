@@ -261,7 +261,15 @@ impl Gpu {
         let lo = vp.hits.partition_point(|h| h.0 < id);
         let row_hits = &vp.hits[lo..lo + vp.hits[lo..].iter().take_while(|h| h.0 == id).count()];
         let bar_start = term.cols.saturating_sub(vp.bar.len());
+        let selected = |c: usize| vp.sel.is_some_and(|(s, e)| if vp.sel_rect { id >= s.0 && id <= e.0 && c >= s.1 && c <= e.1 } else { (id, c) >= s && (id, c) <= e });
+        let mut skip = false;
         for c in 0..term.cols {
+            if skip {
+                // Covered by the wide quad of the icon to its left.
+                skip = false;
+                r.shadow[row * term.cols + c] = Inst { pos: c as u32 | (row as u32) << 16, ..Inst::default() };
+                continue;
+            }
             let mut cell = src.get(c).copied().unwrap_or(Cell::BLANK);
             if overlay && c >= term.cur_col && c - term.cur_col < vp.preedit.len() {
                 cell = vp.preedit[c - term.cur_col];
@@ -288,11 +296,26 @@ impl Gpu {
                 bg = if vp.cur_hit == Some(lo + k) { MATCH_CUR_BG } else { MATCH_BG };
                 fg = MATCH_FG;
             }
-            if vp.sel.is_some_and(|(s, e)| if vp.sel_rect { id >= s.0 && id <= e.0 && c >= s.1 && c <= e.1 } else { (id, c) >= s && (id, c) <= e }) { bg = cfg.selection_bg; fg = cfg.selection_fg; }
+            if selected(c) { bg = cfg.selection_bg; fg = cfg.selection_fg; }
             if cell.attrs & DIM != 0 {
                 fg = (((fg >> 16 & 255) * 6 / 10) << 16) | (((fg >> 8 & 255) * 6 / 10) << 8) | ((fg & 255) * 6 / 10);
             }
-            let span = if cell.attrs & WIDE_CONT != 0 { 0 } else if cell.attrs & WIDE != 0 { 2 } else { 1 };
+            let mut span = if cell.attrs & WIDE_CONT != 0 { 0 } else if cell.attrs & WIDE != 0 { 2 } else { 1 };
+            // Nerd Font style icons (private use, except powerline) are wider than a cell: when the
+            // next cell is an untouched blank, let the icon use both, like iTerm2 and kitty.
+            let u = cell.ch as u32;
+            if span == 1 && ((0xE000..=0xF8FF).contains(&u) && !(0xE0A0..=0xE0D7).contains(&u) || u >= 0xF0000)
+                && cell.ext == 0 && !in_bar && !overlay && !is_cursor && !selected(c) && c + 1 < term.cols
+                && !row_hits.iter().any(|h| c + 1 >= h.1 && c <= h.2) && cursor != Some(c + 1)
+            {
+                let n = src.get(c + 1).copied().unwrap_or(Cell::BLANK);
+                if n.ch == ' ' && n.ext == 0 && n.bg == cell.bg && n.attrs & (WIDE | WIDE_CONT | INVERSE | UNDERLINE | STRIKE) == 0
+                    && cell.attrs & (INVERSE | UNDERLINE | STRIKE) == 0 && !selected(c + 1)
+                {
+                    span = 2;
+                    skip = true;
+                }
+            }
             let mut style = 0u8;
             if cell.attrs & BOLD != 0 { style |= STYLE_BOLD; }
             if cell.attrs & ITALIC != 0 { style |= STYLE_ITALIC; }

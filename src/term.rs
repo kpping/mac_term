@@ -639,24 +639,70 @@ impl Term {
         self.grid[row].dirty = true;
     }
 
-    /// SARA AM (U+0E33) is nikhahit + sara aa. As one glyph its ring hangs left of the cell and is
-    /// clipped, so after a Thai consonant draw it as the compatibility decomposition: the ring
-    /// (U+0E4D, below any tone mark) joins the consonant's cell and U+0E32 takes the next cell.
-    fn split_sara_am(&mut self) -> bool {
+    /// SARA AM (Thai U+0E33, Lao U+0EB3) is nikhahit + sara aa. As one glyph its ring hangs left of
+    /// the cell and is clipped, so after a consonant draw it as the compatibility decomposition:
+    /// the ring joins the consonant's cell (below any tone mark) and sara aa takes the next cell.
+    fn split_sara_am(&mut self, c: char) -> bool {
         if self.cur_col == 0 || self.wrap_pending { return false; }
+        let (cons, tones, ring, aa) = match c {
+            '\u{0E33}' => ('\u{0E01}'..='\u{0E2E}', '\u{0E48}'..='\u{0E4B}', '\u{0E4D}', '\u{0E32}'),
+            '\u{0EB3}' => ('\u{0E81}'..='\u{0EAE}', '\u{0EC8}'..='\u{0ECB}', '\u{0ECD}', '\u{0EB2}'),
+            _ => return false,
+        };
         let (row, col) = (self.cur_row, self.cur_col - 1);
         let cell = self.grid[row].cells[col];
-        if !('\u{0E01}'..='\u{0E2E}').contains(&cell.ch) || cell.attrs & (WIDE | WIDE_CONT) != 0 { return false; }
+        if !cons.contains(&cell.ch) || cell.attrs & (WIDE | WIDE_CONT) != 0 { return false; }
         let mut cluster: Vec<char> = self.cluster(cell.ext).to_vec();
-        if cluster.len() >= 7 || cluster.contains(&'\u{0E4D}') { return false; }
-        let at = cluster.iter().position(|c| ('\u{0E48}'..='\u{0E4B}').contains(c)).unwrap_or(cluster.len());
-        cluster.insert(at, '\u{0E4D}');
+        if cluster.len() >= 7 || cluster.contains(&ring) { return false; }
+        let at = cluster.iter().position(|c| tones.contains(c)).unwrap_or(cluster.len());
+        cluster.insert(at, ring);
         let ext = self.intern(cluster);
         self.grid[row].cells[col].ext = ext;
         self.grid[row].dirty = true;
-        self.put('\u{0E32}', 1);
-        self.last_printed = Some('\u{0E32}');
+        self.put(aa, 1);
+        self.last_printed = Some(aa);
         true
+    }
+
+    /// Grapheme joining: emoji ZWJ sequences, skin tone modifiers, flag pairs and VS16 belong to
+    /// the previous cell instead of starting a new one. Returns true if `c` was consumed.
+    fn join_cluster(&mut self, c: char) -> bool {
+        let u = c as u32;
+        let interesting = u == 0x200D || u == 0xFE0F || (0x1F3FB..=0x1F3FF).contains(&u)
+            || (0x1F1E6..=0x1F1FF).contains(&u) || u >= 0x2190;
+        if !interesting || (self.cur_col == 0 && !self.wrap_pending) { return false; }
+        let row = self.cur_row;
+        let mut col = if self.wrap_pending { self.cur_col } else { self.cur_col - 1 };
+        if self.grid[row].cells[col].attrs & WIDE_CONT != 0 && col > 0 { col -= 1; }
+        let cell = self.grid[row].cells[col];
+        if cell.ch == ' ' && cell.ext == 0 { return false; }
+        let base = cell.ch as u32;
+        let wide = cell.attrs & WIDE != 0;
+        let after_zwj = self.cluster(cell.ext).last() == Some(&'\u{200D}');
+        if after_zwj && u >= 0x2190 && base >= 0x2190 || (0x1F3FB..=0x1F3FF).contains(&u) && wide {
+            self.attach_combining(c);
+            return true;
+        }
+        // Flag: two regional indicators fill one wide cell. VS16 makes a text symbol an emoji (wide).
+        let pair = (0x1F1E6..=0x1F1FF).contains(&u) && (0x1F1E6..=0x1F1FF).contains(&base) && cell.ext == 0;
+        let emoji = u == 0xFE0F && base >= 0xA9 && !self.cluster(cell.ext).contains(&c);
+        if (pair || emoji) && !wide && !self.wrap_pending && col + 1 == self.cur_col && col + 1 < self.cols {
+            let mut cluster: Vec<char> = self.cluster(cell.ext).to_vec();
+            cluster.push(c);
+            let ext = self.intern(cluster);
+            let cells = &mut self.grid[row].cells;
+            if cells[col + 1].attrs & WIDE != 0 && col + 2 < self.cols { cells[col + 2] = Cell::BLANK; }
+            if col + 2 < self.cols && cells[col + 2].attrs & WIDE_CONT != 0 { cells[col + 2] = Cell::BLANK; }
+            let b = cell.attrs & !(WIDE | WIDE_CONT);
+            cells[col].ext = ext;
+            cells[col].attrs |= WIDE;
+            cells[col + 1] = Cell { ch: ' ', ext: 0, attrs: b | WIDE_CONT, fg: cell.fg, bg: cell.bg };
+            self.grid[row].dirty = true;
+            if col + 2 >= self.cols { self.cur_col = self.cols - 1; self.wrap_pending = true; }
+            else { self.cur_col = col + 2; }
+            return true;
+        }
+        false
     }
 
     fn sgr(&mut self, params: &Params) {
@@ -800,7 +846,7 @@ fn arg(params: &Params, n: usize, default: usize) -> usize {
 
 impl Perform for Term {
     fn print(&mut self, c: char) {
-        if c == '\u{0E33}' && self.split_sara_am() { return; }
+        if self.split_sara_am(c) || self.join_cluster(c) { return; }
         match c.width() {
             Some(0) | None => self.attach_combining(c),
             Some(w) => { self.put(c, w); self.last_printed = Some(c); }
@@ -1250,6 +1296,44 @@ mod tests {
         let mut t = Term::new(10, 2, 0);
         feed(&mut t, "a\u{0E33}");
         assert_eq!(t.grid[0].cells[1].ch, '\u{0E33}');
+    }
+
+    fn cells0(t: &Term, n: usize) -> Vec<String> {
+        (0..n).map(|c| { let x = t.grid[0].cells[c];
+            let mut s = String::from(x.ch); s.extend(t.cluster(x.ext));
+            format!("{s}{}{}", if x.attrs & WIDE != 0 { "[W]" } else { "" }, if x.attrs & WIDE_CONT != 0 { "[c]" } else { "" }) }).collect()
+    }
+
+    #[test]
+    fn lao_sara_am_splits_too() {
+        let mut t = Term::new(10, 2, 0);
+        feed(&mut t, "ກ\u{0EB3}x");
+        assert_eq!(cells0(&t, 3), ["ກ\u{0ECD}", "\u{0EB2}", "x"]);
+    }
+
+    #[test]
+    fn emoji_sequences_stay_in_one_cell() {
+        let mut t = Term::new(12, 2, 0);
+        feed(&mut t, "👨\u{200D}👩\u{200D}👧x");
+        assert_eq!(t.cur_col, 3);
+        assert_eq!(cells0(&t, 3)[2], "x");
+        let mut t = Term::new(12, 2, 0);
+        feed(&mut t, "👍🏽x");
+        assert_eq!((t.cur_col, cells0(&t, 3)[2].as_str()), (3, "x"));
+        let mut t = Term::new(12, 2, 0);
+        feed(&mut t, "🇹🇭🇯🇵x");
+        assert_eq!(t.cur_col, 5);
+        assert_eq!(cells0(&t, 5), ["🇹🇭[W]", " [c]", "🇯🇵[W]", " [c]", "x"]);
+        let mut t = Term::new(12, 2, 0);
+        feed(&mut t, "❤\u{FE0F}x1\u{FE0F}");
+        assert_eq!(cells0(&t, 4), ["❤\u{FE0F}[W]", " [c]", "x", "1\u{FE0F}"]);
+    }
+
+    #[test]
+    fn flag_at_the_last_column_does_not_widen() {
+        let mut t = Term::new(5, 2, 0);
+        feed(&mut t, "abcd🇹🇭");
+        assert_eq!(t.grid[1].cells[0].ch, '🇭');
     }
 
     #[test]
