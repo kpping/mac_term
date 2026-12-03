@@ -15,6 +15,16 @@ pub const INVERSE: u16 = 1 << 6;
 pub const STRIKE: u16 = 1 << 7;
 /// Blank cell left at the end of a row when a wide char didn't fit and wrapped. Not content.
 pub const WRAP_PAD: u16 = 1 << 8;
+pub const BLINK: u16 = 1 << 9;
+pub const CONCEAL: u16 = 1 << 10;
+/// Underline style, 3 bits (valid when UNDERLINE is set): see UL_* below.
+pub const UL_SHIFT: u16 = 11;
+pub const UL_MASK: u16 = 7 << UL_SHIFT;
+pub const UL_SINGLE: u16 = 0;
+pub const UL_DOUBLE: u16 = 1;
+pub const UL_CURLY: u16 = 2;
+pub const UL_DOTTED: u16 = 3;
+pub const UL_DASHED: u16 = 4;
 
 /// Color: top byte tag. 0 = default, 1 = palette index, 2 = RGB.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -117,6 +127,15 @@ pub struct Term {
     pub clipboard: Option<String>,
     /// Cursor shape and blink requested by the program (DECSCUSR); None = use the config.
     pub cursor_override: Option<(crate::config::CursorShape, bool)>,
+    /// A BEL arrived; the view rings the bell and clears this.
+    pub bell: bool,
+    /// Colors set by the program (OSC 4/10/11/12); None = the configured ones. `colors_gen`
+    /// changes on every set or reset so the renderer knows to repaint.
+    pub dyn_fg: Option<u32>,
+    pub dyn_bg: Option<u32>,
+    pub dyn_cursor: Option<u32>,
+    pub pal_override: Option<Box<[u32; 256]>>,
+    pub colors_gen: u32,
     /// Bytes to write back to the child (DSR, DA replies).
     pub reply: Vec<u8>,
     /// OSC 133 shell integration: the shell is sitting at a prompt (after mark A, before C).
@@ -150,7 +169,8 @@ impl Term {
             on_alt: false, cursor_visible: true, app_cursor: false,
             bracketed_paste: false, focus_events: false, sync_since: None, cwd: None, mouse: MouseMode::Off, mouse_sgr: false,
             autowrap: true, origin: false,
-            title: None, title_dirty: false, clipboard: None, cursor_override: None,
+            title: None, title_dirty: false, clipboard: None, bell: false,
+            dyn_fg: None, dyn_bg: None, dyn_cursor: None, pal_override: None, colors_gen: 0, cursor_override: None,
             reply: Vec::new(), at_prompt: false, prompt_start: 0, prompts: Vec::new(), integrated: false,
             pool: Vec::new(), pool_map: HashMap::new(),
             last_printed: None,
@@ -206,6 +226,26 @@ impl Term {
         } else {
             self.prompts.iter().find(|&&p| p > from).copied()
         }
+    }
+
+    /// Move to the next tab stop `n` times; with none left, stop at the last column.
+    fn tab_forward(&mut self, n: usize) {
+        for _ in 0..n {
+            let mut c = self.cur_col + 1;
+            while c < self.cols - 1 && !self.tabs[c] { c += 1; }
+            self.cur_col = c.min(self.cols - 1);
+        }
+        self.wrap_pending = false;
+    }
+
+    /// Move to the previous tab stop `n` times; with none left, stop at column 0.
+    fn tab_back(&mut self, n: usize) {
+        for _ in 0..n {
+            let mut c = self.cur_col.saturating_sub(1);
+            while c > 0 && !self.tabs[c] { c -= 1; }
+            self.cur_col = c;
+        }
+        self.wrap_pending = false;
     }
 
     fn reset_tabs(&mut self) {
@@ -706,23 +746,41 @@ impl Term {
     }
 
     fn sgr(&mut self, params: &Params) {
-        let flat: Vec<u16> = params.iter().flat_map(|p| p.iter().copied()).collect();
-        if flat.is_empty() { self.attrs = 0; self.fg = Color::DEFAULT; self.bg = Color::DEFAULT; return; }
+        // Work on parameter groups: `4:3` is one group (code 4, sub-parameter 3), `38;2;r;g;b` is
+        // five groups. Sub-parameters never leak into the next code.
+        let groups: Vec<&[u16]> = params.iter().collect();
+        if groups.is_empty() { self.attrs = 0; self.fg = Color::DEFAULT; self.bg = Color::DEFAULT; return; }
+        let set_ul = |attrs: &mut u16, style: u16| *attrs = (*attrs & !UL_MASK) | UNDERLINE | style << UL_SHIFT;
         let mut i = 0;
-        while i < flat.len() {
-            let p = flat[i];
+        while i < groups.len() {
+            let g = groups[i];
+            let p = g[0];
+            i += 1;
             match p {
                 0 => { self.attrs = 0; self.fg = Color::DEFAULT; self.bg = Color::DEFAULT; }
                 1 => self.attrs |= BOLD,
                 2 => self.attrs |= DIM,
                 3 => self.attrs |= ITALIC,
-                4 => self.attrs |= UNDERLINE,
+                4 => match g.get(1) {
+                    None | Some(1) => set_ul(&mut self.attrs, UL_SINGLE),
+                    Some(0) => self.attrs &= !(UNDERLINE | UL_MASK),
+                    Some(2) => set_ul(&mut self.attrs, UL_DOUBLE),
+                    Some(3) => set_ul(&mut self.attrs, UL_CURLY),
+                    Some(4) => set_ul(&mut self.attrs, UL_DOTTED),
+                    Some(5) => set_ul(&mut self.attrs, UL_DASHED),
+                    Some(_) => set_ul(&mut self.attrs, UL_SINGLE),
+                },
+                5 | 6 => self.attrs |= BLINK,
                 7 => self.attrs |= INVERSE,
+                8 => self.attrs |= CONCEAL,
                 9 => self.attrs |= STRIKE,
+                21 => set_ul(&mut self.attrs, UL_DOUBLE),
                 22 => self.attrs &= !(BOLD | DIM),
                 23 => self.attrs &= !ITALIC,
-                24 => self.attrs &= !UNDERLINE,
+                24 => self.attrs &= !(UNDERLINE | UL_MASK),
+                25 => self.attrs &= !BLINK,
                 27 => self.attrs &= !INVERSE,
+                28 => self.attrs &= !CONCEAL,
                 29 => self.attrs &= !STRIKE,
                 30..=37 => self.fg = Color::idx((p - 30) as u8),
                 39 => self.fg = Color::DEFAULT,
@@ -730,27 +788,17 @@ impl Term {
                 49 => self.bg = Color::DEFAULT,
                 90..=97 => self.fg = Color::idx((p - 90 + 8) as u8),
                 100..=107 => self.bg = Color::idx((p - 100 + 8) as u8),
-                38 | 48 => {
-                    let target_fg = p == 38;
-                    let col = match flat.get(i + 1) {
-                        Some(5) => { let c = flat.get(i + 2).map(|&v| Color::idx(v as u8)); i += 2; c }
-                        Some(2) => {
-                            // Handles both 38;2;r;g;b and 38:2::r:g:b (colorspace slot) forms.
-                            let rest = &flat[i + 2..];
-                            let off = if rest.len() >= 4 && params.iter().any(|p| p.len() > 4) { 1 } else { 0 };
-                            let c = if rest.len() >= off + 3 {
-                                Some(Color::rgb(rest[off] as u8, rest[off + 1] as u8, rest[off + 2] as u8))
-                            } else { None };
-                            i += 1 + off + 3;
-                            c
-                        }
-                        _ => None,
-                    };
-                    if let Some(c) = col { if target_fg { self.fg = c } else { self.bg = c } }
+                // 58 sets the underline color. A cell has no room for one, so the color is parsed
+                // (to keep the following codes in sync) and the underline uses the text color.
+                38 | 48 | 58 => {
+                    let (c, used) = ext_color(g, &groups[i..]);
+                    i += used;
+                    if let Some(c) = c {
+                        if p == 38 { self.fg = c } else if p == 48 { self.bg = c }
+                    }
                 }
                 _ => {}
             }
-            i += 1;
         }
     }
 
@@ -856,12 +904,8 @@ impl Perform for Term {
     fn execute(&mut self, byte: u8) {
         match byte {
             0x08 => { self.cur_col = self.cur_col.saturating_sub(1); self.wrap_pending = false; }
-            0x09 => {
-                let mut c = self.cur_col + 1;
-                while c < self.cols - 1 && !self.tabs[c] { c += 1; }
-                self.cur_col = c.min(self.cols - 1);
-                self.wrap_pending = false;
-            }
+            0x07 => self.bell = true,
+            0x09 => self.tab_forward(1),
             0x0A..=0x0C => { self.linefeed(); self.wrap_pending = false; }
             0x0D => { self.cur_col = 0; self.wrap_pending = false; }
             _ => {}
@@ -922,6 +966,14 @@ impl Perform for Term {
             'F' => { self.cur_row = self.cur_row.saturating_sub(n1); self.cur_col = 0; self.wrap_pending = false; }
             'G' | '`' => { self.cur_col = (n1 - 1).min(self.cols - 1); self.wrap_pending = false; }
             'H' | 'f' => self.goto(n1 - 1, arg(params, 1, 1) - 1),
+            'I' => self.tab_forward(n1),
+            'Z' => self.tab_back(n1),
+            // TBC: 0 clears the stop at the cursor, 3 clears all of them.
+            'g' => match arg(params, 0, 0) {
+                0 => if self.cur_col < self.tabs.len() { self.tabs[self.cur_col] = false; },
+                3 => self.tabs.iter_mut().for_each(|t| *t = false),
+                _ => {}
+            },
             'd' => { let c = self.cur_col; self.goto(n1 - 1, c); }
             'J' => {
                 let (r, c) = (self.cur_row, self.cur_col);
@@ -1010,35 +1062,59 @@ impl Perform for Term {
 
     fn osc_dispatch(&mut self, params: &[&[u8]], bell: bool) {
         match params.first().map(|p| &p[..]) {
-            // Dynamic colors: 10 foreground, 11 background, 12 cursor. Only queries ("?") are
-            // answered; the colors are the configured ones. Several values may follow (10;?;?).
+            // Dynamic colors: 10 foreground, 11 background, 12 cursor. "?" answers with the current
+            // color, anything else sets it. Several values may follow (10;?;?), one per color.
             Some(b"10" | b"11" | b"12") => {
                 let base = if params[0] == b"10" { 10 } else if params[0] == b"11" { 11 } else { 12 };
                 let cfg = crate::config::get();
                 for (i, p) in params[1..].iter().enumerate() {
-                    if *p != b"?" { continue; }
-                    let rgb = match base + i {
-                        10 => cfg.foreground,
-                        11 => cfg.background,
-                        12 => cfg.cursor_color.unwrap_or(cfg.foreground),
-                        _ => continue,
-                    };
-                    self.reply_osc(&format!("{};{}", base + i, xterm_rgb(rgb)), bell);
+                    let which = base + i;
+                    if which > 12 { break; }
+                    if *p == b"?" {
+                        let rgb = match which {
+                            10 => self.dyn_fg.unwrap_or(cfg.foreground),
+                            11 => self.dyn_bg.unwrap_or(cfg.background),
+                            _ => self.dyn_cursor.or(cfg.cursor_color).unwrap_or(self.dyn_fg.unwrap_or(cfg.foreground)),
+                        };
+                        self.reply_osc(&format!("{which};{}", xterm_rgb(rgb)), bell);
+                    } else if let Some(c) = parse_color(p) {
+                        match which { 10 => self.dyn_fg = Some(c), 11 => self.dyn_bg = Some(c), _ => self.dyn_cursor = Some(c) }
+                        self.colors_changed();
+                    }
                 }
                 return;
             }
-            // Palette query: 4 ; index ; ? [; index ; ?]...
+            // Reset dynamic colors: 110 foreground, 111 background, 112 cursor.
+            Some(b"110" | b"111" | b"112") => {
+                match params[0] { b"110" => self.dyn_fg = None, b"111" => self.dyn_bg = None, _ => self.dyn_cursor = None }
+                self.colors_changed();
+                return;
+            }
+            // Palette: 4 ; index ; spec|? [; index ; spec|?]...
             Some(b"4") => {
-                let pal = crate::gpu::build_palette();
                 for pair in params[1..].chunks(2) {
                     let (Some(i), Some(q)) = (pair.first(), pair.get(1)) else { break };
-                    let idx = std::str::from_utf8(i).ok().and_then(|v| v.parse::<usize>().ok());
+                    let Some(idx) = std::str::from_utf8(i).ok().and_then(|v| v.parse::<usize>().ok()).filter(|&i| i < 256) else { continue };
                     if *q == b"?" {
-                        if let Some(idx) = idx.filter(|&i| i < 256) {
-                            self.reply_osc(&format!("4;{idx};{}", xterm_rgb(pal[idx])), bell);
-                        }
+                        let rgb = self.pal_override.as_ref().map_or_else(|| crate::gpu::build_palette()[idx], |p| p[idx]);
+                        self.reply_osc(&format!("4;{idx};{}", xterm_rgb(rgb)), bell);
+                    } else if let Some(c) = parse_color(q) {
+                        self.pal_override.get_or_insert_with(|| Box::new(crate::gpu::build_palette()))[idx] = c;
+                        self.colors_changed();
                     }
                 }
+                return;
+            }
+            // Reset palette entries: 104 alone resets all, 104 ; n ; m resets those.
+            Some(b"104") => {
+                if params.len() <= 1 { self.pal_override = None; }
+                else if let Some(p) = self.pal_override.as_mut() {
+                    let base = crate::gpu::build_palette();
+                    for i in &params[1..] {
+                        if let Some(n) = std::str::from_utf8(i).ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n < 256) { p[n] = base[n]; }
+                    }
+                }
+                self.colors_changed();
                 return;
             }
             Some(b"7") => {
@@ -1081,12 +1157,65 @@ impl Perform for Term {
 }
 
 impl Term {
+    fn colors_changed(&mut self) {
+        self.colors_gen = self.colors_gen.wrapping_add(1);
+        self.mark_all_dirty();
+    }
+
     /// Queue an OSC reply, ended the way the query was (BEL or ST).
     fn reply_osc(&mut self, body: &str, bell: bool) {
         self.reply.extend_from_slice(b"\x1b]");
         self.reply.extend_from_slice(body.as_bytes());
         self.reply.extend_from_slice(if bell { b"\x07" } else { b"\x1b\\" });
     }
+}
+
+/// An extended color after SGR 38/48/58. `g` is the group holding the code; `rest` the groups
+/// after it. Colon form (`38:5:n`, `38:2:r:g:b`, `38:2:cs:r:g:b`) lives entirely in `g`; the
+/// semicolon form (`38;5;n`, `38;2;r;g;b`) spreads over `rest`. Returns the color and how many
+/// groups of `rest` it used.
+fn ext_color(g: &[u16], rest: &[&[u16]]) -> (Option<Color>, usize) {
+    let b = |v: u16| v.min(255) as u8;
+    if g.len() > 1 {
+        return match g[1] {
+            5 => (g.get(2).map(|&n| Color::idx(b(n))), 0),
+            2 => {
+                let v = &g[2..];
+                let v = if v.len() >= 4 { &v[v.len() - 3..] } else if v.len() == 3 { v } else { return (None, 0) };
+                (Some(Color::rgb(b(v[0]), b(v[1]), b(v[2]))), 0)
+            }
+            _ => (None, 0),
+        };
+    }
+    match rest.first().map(|g| g[0]) {
+        Some(5) => (rest.get(1).map(|g| Color::idx(b(g[0]))), rest.len().min(2)),
+        Some(2) if rest.len() >= 4 => (Some(Color::rgb(b(rest[1][0]), b(rest[2][0]), b(rest[3][0]))), 4),
+        Some(2) => (None, rest.len()),
+        _ => (None, 0),
+    }
+}
+
+/// An X11-style color spec as sent with OSC 4/10/11/12: `rgb:r/g/b` (1-4 hex digits per channel)
+/// or `#rgb`, `#rrggbb`, `#rrrgggbbb`, `#rrrrggggbbbb`.
+fn parse_color(spec: &[u8]) -> Option<u32> {
+    let s = std::str::from_utf8(spec).ok()?;
+    let scale = |h: &str| -> Option<u32> {
+        if h.is_empty() || h.len() > 4 { return None; }
+        let v = u32::from_str_radix(h, 16).ok()?;
+        let max = (1u32 << (4 * h.len())) - 1;
+        Some((v * 255 + max / 2) / max)
+    };
+    let (r, g, b) = if let Some(rest) = s.strip_prefix("rgb:") {
+        let mut it = rest.split('/');
+        let (r, g, b) = (it.next()?, it.next()?, it.next()?);
+        if it.next().is_some() { return None; }
+        (scale(r)?, scale(g)?, scale(b)?)
+    } else if let Some(h) = s.strip_prefix('#') {
+        if h.is_empty() || h.len() % 3 != 0 || h.len() > 12 || !h.is_ascii() { return None; }
+        let n = h.len() / 3;
+        (scale(&h[..n])?, scale(&h[n..2 * n])?, scale(&h[2 * n..])?)
+    } else { return None };
+    Some(r << 16 | g << 8 | b)
 }
 
 /// `0xRRGGBB` as xterm's `rgb:rrrr/gggg/bbbb` (16 bits per channel).
@@ -1157,6 +1286,130 @@ mod tests {
         feed(&mut t, "\x1b[>c\x1b[>0q");
         let r = String::from_utf8_lossy(&t.reply).into_owned();
         assert!(r.starts_with("\x1b[>1;10;0c\x1bP>|mTerm ") && r.ends_with("\x1b\\"), "{r:?}");
+    }
+
+    fn style(t: &mut Term, seq: &str) -> (u16, Color, Color) {
+        t.attrs = 0; t.fg = Color::DEFAULT; t.bg = Color::DEFAULT;
+        feed(t, seq);
+        (t.attrs, t.fg, t.bg)
+    }
+
+    #[test]
+    fn sgr_underline_styles_and_colon_forms() {
+        let mut t = Term::new(20, 4, 100);
+        let ul = |a: u16| (a & UNDERLINE != 0, (a & UL_MASK) >> UL_SHIFT);
+        assert_eq!(ul(style(&mut t, "\x1b[4m").0), (true, UL_SINGLE));
+        assert_eq!(ul(style(&mut t, "\x1b[4:3m").0), (true, UL_CURLY));
+        assert_eq!(ul(style(&mut t, "\x1b[4:2m").0), (true, UL_DOUBLE));
+        assert_eq!(ul(style(&mut t, "\x1b[21m").0), (true, UL_DOUBLE));
+        let (a, _, _) = style(&mut t, "\x1b[4:3m\x1b[4:0m");
+        assert_eq!(a, 0, "4:0 removes only the underline");
+        let (a, _, _) = style(&mut t, "\x1b[1;4:3m\x1b[4:0m");
+        assert_eq!(a, BOLD, "4:0 keeps other attributes");
+        let (a, _, _) = style(&mut t, "\x1b[4:3;24m");
+        assert_eq!(a, 0);
+        // The sub-parameter must not be read as its own SGR code (3 = italic).
+        assert_eq!(style(&mut t, "\x1b[4:3m").0 & ITALIC, 0);
+    }
+
+    #[test]
+    fn sgr_blink_conceal_and_their_resets() {
+        let mut t = Term::new(20, 4, 100);
+        assert_eq!(style(&mut t, "\x1b[5m").0, BLINK);
+        assert_eq!(style(&mut t, "\x1b[5;25m").0, 0);
+        assert_eq!(style(&mut t, "\x1b[8m").0, CONCEAL);
+        assert_eq!(style(&mut t, "\x1b[8;28m").0, 0);
+    }
+
+    #[test]
+    fn sgr_underline_color_is_consumed_not_misread() {
+        let mut t = Term::new(20, 4, 100);
+        // 58 must not leak its numbers (2, r, g, b) into other codes: no DIM, no colors.
+        for seq in ["\x1b[58:2::255:0:0m", "\x1b[58:2:255:0:0m", "\x1b[58;2;255;0;0m", "\x1b[58:5:9m", "\x1b[58;5;9m", "\x1b[59m"] {
+            let (a, fg, bg) = style(&mut t, seq);
+            assert_eq!((a, fg, bg), (0, Color::DEFAULT, Color::DEFAULT), "{seq:?}");
+        }
+        let (a, fg, _) = style(&mut t, "\x1b[58;2;1;2;3;1;38;5;4m");
+        assert_eq!((a, fg), (BOLD, Color::idx(4)));
+    }
+
+    #[test]
+    fn sgr_colon_color_does_not_shift_a_later_semicolon_color() {
+        let mut t = Term::new(20, 4, 100);
+        let (_, fg, bg) = style(&mut t, "\x1b[38:2::1:2:3;48;2;4;5;6m");
+        assert_eq!((fg, bg), (Color::rgb(1, 2, 3), Color::rgb(4, 5, 6)));
+        let (_, fg, bg) = style(&mut t, "\x1b[38:2:1:2:3;48:2::4:5:6m");
+        assert_eq!((fg, bg), (Color::rgb(1, 2, 3), Color::rgb(4, 5, 6)));
+        let (_, fg, bg) = style(&mut t, "\x1b[38;2;1;2;3;48:2::4:5:6m");
+        assert_eq!((fg, bg), (Color::rgb(1, 2, 3), Color::rgb(4, 5, 6)));
+        let (_, fg, bg) = style(&mut t, "\x1b[38:5:200;48;5;100m");
+        assert_eq!((fg, bg), (Color::idx(200), Color::idx(100)));
+        // Out-of-range values clamp instead of wrapping.
+        assert_eq!(style(&mut t, "\x1b[38;5;300m").1, Color::idx(255));
+    }
+
+    #[test]
+    fn tab_forward_back_and_clear() {
+        let mut t = Term::new(30, 4, 100);
+        feed(&mut t, "\x1b[2I");
+        assert_eq!(t.cur_col, 16);
+        feed(&mut t, "\x1b[Z");
+        assert_eq!(t.cur_col, 8);
+        feed(&mut t, "\x1b[5Z");
+        assert_eq!(t.cur_col, 0);
+        feed(&mut t, "\x1b[9I");
+        assert_eq!(t.cur_col, 29, "no stop left: last column");
+        feed(&mut t, "\x1b[1;9H\x1b[g\x1b[1;1H\t");
+        assert_eq!(t.cur_col, 16, "stop at 8 cleared");
+        feed(&mut t, "\x1b[3g\x1b[1;1H\t");
+        assert_eq!(t.cur_col, 29, "all stops cleared");
+        feed(&mut t, "\x1b[1;5H\x1bH\x1b[1;1H\t");
+        assert_eq!(t.cur_col, 4, "HTS sets a stop");
+    }
+
+    #[test]
+    fn bel_sets_the_flag_but_osc_terminator_does_not() {
+        let mut t = Term::new(20, 4, 100);
+        feed(&mut t, "\x1b]0;title\x07");
+        assert!(!t.bell);
+        feed(&mut t, "a\x07");
+        assert!(t.bell);
+    }
+
+    #[test]
+    fn parse_color_forms() {
+        assert_eq!(parse_color(b"rgb:ff/80/00"), Some(0xff8000));
+        assert_eq!(parse_color(b"rgb:ffff/8080/0000"), Some(0xff8000));
+        assert_eq!(parse_color(b"rgb:f/0/0"), Some(0xff0000));
+        assert_eq!(parse_color(b"#ff8000"), Some(0xff8000));
+        assert_eq!(parse_color(b"#f80"), Some(0xff8800));
+        assert_eq!(parse_color(b"#ffff80800000"), Some(0xff8000));
+        for bad in [&b"?"[..], b"rgb:zz/00/00", b"rgb:ff/00", b"#ff", b"#", b"red", b"rgb:fffff/0/0"] {
+            assert_eq!(parse_color(bad), None, "{:?}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn osc_sets_and_resets_colors() {
+        let mut t = Term::new(20, 4, 100);
+        let g0 = t.colors_gen;
+        feed(&mut t, "\x1b]11;#102030\x07\x1b]10;rgb:ff/ff/ff\x1b\\\x1b]12;#abcdef\x07");
+        assert_eq!((t.dyn_bg, t.dyn_fg, t.dyn_cursor), (Some(0x102030), Some(0xffffff), Some(0xabcdef)));
+        assert_ne!(t.colors_gen, g0);
+        feed(&mut t, "\x1b]11;?\x07");
+        assert_eq!(String::from_utf8_lossy(&t.reply), format!("\x1b]11;{}\x07", xterm_rgb(0x102030)));
+        t.reply.clear();
+        feed(&mut t, "\x1b]4;1;#ff0000;300;#00ff00;2;?\x07");
+        assert_eq!(t.pal_override.as_ref().unwrap()[1], 0xff0000);
+        assert!(String::from_utf8_lossy(&t.reply).starts_with("\x1b]4;2;rgb:"));
+        feed(&mut t, "\x1b]104;1\x07");
+        assert_eq!(t.pal_override.as_ref().unwrap()[1], crate::gpu::build_palette()[1]);
+        feed(&mut t, "\x1b]104\x07\x1b]110\x07\x1b]111\x07\x1b]112\x07");
+        assert!(t.pal_override.is_none() && t.dyn_fg.is_none() && t.dyn_bg.is_none() && t.dyn_cursor.is_none());
+        // A bad spec changes nothing.
+        let g = t.colors_gen;
+        feed(&mut t, "\x1b]11;notacolor\x07");
+        assert!(t.dyn_bg.is_none() && t.colors_gen == g);
     }
 
     #[test]

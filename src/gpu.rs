@@ -109,6 +109,8 @@ pub struct Gpu {
     palette: [u32; 256],
     pub default_fg: u32,
     pub default_bg: u32,
+    /// Cursor color set by the program (OSC 12) for the window being drawn.
+    cursor_dyn: Option<u32>,
 }
 
 /// Per-window render state: the layer and instance buffers.
@@ -121,6 +123,8 @@ pub struct Renderer {
     cols: usize,
     /// (glyph set index, generation) the shadow was built against.
     built_for: Option<(usize, u64)>,
+    /// `Term::colors_gen` the shadow was built against.
+    colors_gen: u32,
 }
 
 pub fn build_palette() -> [u32; 256] {
@@ -155,7 +159,7 @@ impl Renderer {
         layer.setMaximumDrawableCount(2);
         Renderer {
             layer, shadow: Vec::new(), bufs: (0..FRAMES).map(|_| None).collect(), frame: 0,
-            last_cursor: (0, 0), cols: 0, built_for: None,
+            last_cursor: (0, 0), cols: 0, built_for: None, colors_gen: 0,
         }
     }
 }
@@ -177,6 +181,7 @@ impl Gpu {
         Some(Gpu {
             device, queue, pipeline, sets: Vec::new(),
             palette: build_palette(), default_fg: crate::config::get().foreground, default_bg: crate::config::get().background,
+            cursor_dyn: None,
         })
     }
 
@@ -287,7 +292,7 @@ impl Gpu {
             if cell.attrs & INVERSE != 0 { std::mem::swap(&mut fg, &mut bg); }
             let is_cursor = cursor == Some(c);
             if is_cursor && vp.cursor_shape == crate::config::CursorShape::Block {
-                match cfg.cursor_color {
+                match self.cursor_dyn.or(cfg.cursor_color) {
                     None => std::mem::swap(&mut fg, &mut bg),
                     Some(cc) => { fg = cfg.cursor_text.unwrap_or(bg); bg = cc; }
                 }
@@ -316,10 +321,11 @@ impl Gpu {
                     skip = true;
                 }
             }
+            if cell.attrs & CONCEAL != 0 { cell.ch = ' '; cell.ext = 0; }
             let mut style = 0u8;
             if cell.attrs & BOLD != 0 { style |= STYLE_BOLD; }
             if cell.attrs & ITALIC != 0 { style |= STYLE_ITALIC; }
-            if cell.attrs & UNDERLINE != 0 { style |= STYLE_UNDERLINE; }
+            if cell.attrs & UNDERLINE != 0 { style |= STYLE_UNDERLINE | (((cell.attrs & UL_MASK) >> UL_SHIFT) as u8) << STYLE_UL_SHIFT; }
             if cell.attrs & STRIKE != 0 { style |= STYLE_STRIKE; }
             let blank = cell.ch == ' ' && cell.ext == 0 && style & (STYLE_UNDERLINE | STYLE_STRIKE) == 0;
             let (mut slot, mut has) = (0u32, 0u32);
@@ -340,6 +346,23 @@ impl Gpu {
     }
 
     pub fn render(&mut self, r: &mut Renderer, term: &mut Term, vp_px: (f64, f64), scale: f64, vp: &ViewParams) {
+        // Colors the program set with OSC 4/10/11/12 apply to this window only, so swap them in
+        // for the frame and put the shared ones back afterwards.
+        let saved = (self.palette, self.default_fg, self.default_bg);
+        if let Some(p) = &term.pal_override { self.palette = **p; }
+        if let Some(c) = term.dyn_fg { self.default_fg = c; }
+        if let Some(c) = term.dyn_bg { self.default_bg = c; }
+        self.cursor_dyn = term.dyn_cursor;
+        if r.colors_gen != term.colors_gen {
+            r.colors_gen = term.colors_gen;
+            term.mark_all_dirty();
+        }
+        self.render_inner(r, term, vp_px, scale, vp);
+        (self.palette, self.default_fg, self.default_bg) = saved;
+        self.cursor_dyn = None;
+    }
+
+    fn render_inner(&mut self, r: &mut Renderer, term: &mut Term, vp_px: (f64, f64), scale: f64, vp: &ViewParams) {
         let si = self.set_index(scale, vp.font_pt);
         let n = term.cols * term.rows;
         let generation = self.sets[si].generation;
@@ -403,7 +426,7 @@ impl Gpu {
             pad: [pad.0 as f32, pad.1 as f32],
             gamma: if scale < 1.5 { 0.45 } else { 0.85 },
             cthick: ((set.font.cell_h as f64 / 14.0).round()).max(1.0) as f32,
-            cursor: { let c = crate::config::get().cursor_color.unwrap_or(self.default_fg);
+            cursor: { let c = self.cursor_dyn.or(crate::config::get().cursor_color).unwrap_or(self.default_fg);
                 [(c >> 16 & 255) as f32 / 255.0, (c >> 8 & 255) as f32 / 255.0, (c & 255) as f32 / 255.0, 1.0] },
         };
         unsafe {

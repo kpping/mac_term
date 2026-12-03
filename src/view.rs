@@ -210,6 +210,7 @@ extern "C" fn on_pty_readable(ctx: *mut c_void) {
             let r = std::mem::take(&mut st.term.reply);
             let _ = st.pty.write_all(&r);
         }
+        if std::mem::take(&mut st.term.bell) { ring_bell(); }
         if let Some(text) = st.term.clipboard.take() {
             // OSC 52 write: only right after user input, so `cat file` can't clobber the clipboard.
             if st.last_input.is_some_and(|t| t.elapsed() < OSC52_WINDOW) {
@@ -231,6 +232,21 @@ extern "C" fn on_pty_readable(ctx: *mut c_void) {
 }
 
 /// Source cancel handler: the only place the PTY fd is closed once a source owns it.
+/// BEL: the system alert sound, and a dock bounce when the app is in the background. At most
+/// five a second, so `cat` of a binary file doesn't buzz for minutes.
+fn ring_bell() {
+    thread_local! { static LAST: StdCell<Option<std::time::Instant>> = const { StdCell::new(None) }; }
+    let now = std::time::Instant::now();
+    if LAST.get().is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(200)) { return; }
+    LAST.set(Some(now));
+    unsafe extern "C" { fn NSBeep(); }
+    unsafe { NSBeep() };
+    if let Some(mtm) = MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(mtm);
+        if !app.isActive() { app.requestUserAttention(NSRequestUserAttentionType::InformationalRequest); }
+    }
+}
+
 extern "C" fn on_pty_cancel(ctx: *mut c_void) {
     let b = unsafe { Box::from_raw(ctx as *mut SrcCtx) };
     unsafe { libc::close(b.fd) };

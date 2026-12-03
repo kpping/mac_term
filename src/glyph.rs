@@ -52,6 +52,8 @@ pub const STYLE_BOLD: u8 = 1;
 pub const STYLE_ITALIC: u8 = 2;
 pub const STYLE_UNDERLINE: u8 = 4;
 pub const STYLE_STRIKE: u8 = 8;
+/// Underline style (UL_* in term.rs) in bits 4-6.
+pub const STYLE_UL_SHIFT: u8 = 4;
 
 struct Canvas { ctx: CF, buf: Box<[u8]>, w: usize }
 
@@ -164,7 +166,33 @@ impl Font {
             let w = cv.w as f64;
             let th = (cell_h as f64 / 18.0).max(1.0).round();
             if style & STYLE_UNDERLINE != 0 {
-                CGContextFillRect(cv.ctx, CGRect { x: 0.0, y: (descent - th * 1.5).max(0.0), w, h: th });
+                let y = (descent - th * 1.5).max(0.0);
+                let rect = |x: f64, y: f64, w: f64, h: f64| CGContextFillRect(cv.ctx, CGRect { x, y, w, h });
+                match (style >> STYLE_UL_SHIFT) & 7 {
+                    1 => { rect(0.0, y, w, th); rect(0.0, y + th * 2.0, w, th); } // double
+                    2 => { // curly: a triangle wave, one step per pixel column
+                        let amp = (th * 1.5).max(2.0);
+                        let period = (amp * 4.0).max(4.0);
+                        let mut x = 0.0;
+                        while x < w {
+                            let t = (x % period) / period;
+                            let wave = if t < 0.5 { t * 2.0 } else { 2.0 - t * 2.0 };
+                            rect(x, y + wave * amp, 1.0, th);
+                            x += 1.0;
+                        }
+                    }
+                    3 => { // dotted
+                        let d = (th * 2.0).max(2.0);
+                        let mut x = 0.0;
+                        while x < w { rect(x, y, th, th); x += d; }
+                    }
+                    4 => { // dashed
+                        let d = (th * 4.0).max(4.0);
+                        let mut x = 0.0;
+                        while x < w { rect(x, y, d * 0.6, th); x += d; }
+                    }
+                    _ => rect(0.0, y, w, th),
+                }
             }
             if style & STYLE_STRIKE != 0 {
                 CGContextFillRect(cv.ctx, CGRect { x: 0.0, y: cell_h as f64 * 0.38, w, h: th });

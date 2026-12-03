@@ -17,13 +17,14 @@ implement.
 
 Found by comparing with iTerm2, Alacritty, Ghostty, kitty and WezTerm. Roughly in priority order.
 
-- [ ] Bell (BEL): sound, visual flash or dock bounce, configurable.
+- [x] Bell (BEL): system sound + dock bounce when in the background, rate limited. [ ] Not configurable, no visual flash.
 - [x] Focus reporting (DECSET 1004), used by vim and tmux.
 - [x] OSC 10/11/12 and OSC 4 color queries (nvim, bat and delta detect dark/light from these).
 - [x] DA2, XTVERSION and DECRQM replies (only DA1 answers today).
 - [x] Synchronized output (DECSET 2026) to avoid flicker and tearing in TUIs.
 - [ ] OSC 8 hyperlinks (see Cmd+click under Features).
-- [ ] Underline styles and color (SGR 4:2/4:3/4:4/4:5, 58/59), blink (SGR 5) and conceal (SGR 8).
+- [x] Underline styles (SGR 4:x, 21), conceal (SGR 8); blink (SGR 5) is parsed but not animated; 58/59 are parsed but the underline color is not stored (no room in the 16-byte cell).
+- [x] OSC 4/10/11/12 set and OSC 104/110/111/112 reset, per window. CSI I / Z / g (tab forward, back, clear).
 - [x] OSC 7 current working directory.
 
 ## Features
