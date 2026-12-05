@@ -124,6 +124,9 @@ struct Win {
     frames: u64,
     /// Drawable pool currently shrunk because the window is hidden.
     shrunk: bool,
+    /// Bounded follow-up draw scheduled when a tab/window becomes active before occlusion/drawable catches up.
+    show_retry_pending: bool,
+    show_retries: u8,
 }
 
 /// How a window's profile was chosen (`.workflow/spec.md` §5.1).
@@ -353,13 +356,19 @@ extern "C" fn on_blink_tick(ctx: *mut c_void) {
     });
 }
 
-/// One-shot follow-up after a tab/window was shown but its occlusion state hadn't caught up yet.
+/// Bounded follow-up after a tab/window was shown but occlusionState, layout, or nextDrawable
+/// had not caught up yet. Stops immediately once a frame presents (or after 4 attempts).
 extern "C" fn on_show_retry(ctx: *mut c_void) {
     with_win(ctx as u64, |st| {
-        if !st.shrunk { return; } // something already redrew it
-        // A key window that is on screen is showing, whatever occlusionState still says.
-        let force = st.window.isKeyWindow() && st.window.isVisible();
-        st.redraw_inner(force);
+        st.show_retry_pending = false;
+        if !st.window.isVisible() {
+            st.show_retries = 0;
+            return;
+        }
+        let force = st.window.isKeyWindow();
+        if !st.redraw_inner(force) {
+            st.schedule_show_retry();
+        }
     });
 }
 
@@ -610,8 +619,8 @@ impl Win {
         self.update_agent_dot();
         self.ensure_blink();
         if self.font_pt != old_pt {
-            let (w, h) = (self.px.0 / self.scale, self.px.1 / self.scale);
-            if flush_and_redraw { self.resize(w, h, self.scale); } else { self.refit(w, h, self.scale); }
+            let (w, h, scale) = self.live_geometry().unwrap_or((self.px.0 / self.scale, self.px.1 / self.scale, self.scale));
+            if flush_and_redraw { self.resize(w, h, scale); } else { self.refit(w, h, scale); }
         }
         if flush_and_redraw {
             if !self.term.reply.is_empty() {
@@ -645,18 +654,67 @@ impl Win {
 
     fn redraw(&mut self) { self.redraw_inner(false); }
 
-    /// Redraw because the window just became key or its occlusion changed. A native tab switch can
-    /// deliver these before AppKit marks the window Visible, which would skip the draw and leave the
-    /// shrunk 1x1 drawable stretched on screen; so retry once on the next main-queue turn.
-    fn redraw_on_show(&mut self) {
-        let before = self.frames;
-        self.redraw();
-        if self.frames == before && self.shrunk {
+    /// Schedule a bounded retry (0ms on first turn, then 16ms up to 4 attempts total) when a
+    /// newly shown tab/window hasn't finished updating occlusionState, bounds, or Metal drawables.
+    fn schedule_show_retry(&mut self) {
+        if self.show_retry_pending || self.show_retries >= 4 { return; }
+        self.show_retry_pending = true;
+        self.show_retries += 1;
+        if self.show_retries == 1 {
             unsafe { dispatch_async_f(&_dispatch_main_q, self.id as *mut c_void, on_show_retry); }
+        } else {
+            unsafe { dispatch_after_f(dispatch_time(0, 16_000_000), &_dispatch_main_q, self.id as *mut c_void, on_show_retry); }
         }
     }
 
-    fn redraw_inner(&mut self, force: bool) {
+    /// Live content view size (points) and backing scale factor, ignoring transient degenerate frames.
+    fn live_geometry(&self) -> Option<(f64, f64, f64)> {
+        let view = self.window.contentView()?;
+        let s = view.bounds().size;
+        let scale = self.window.backingScaleFactor();
+        if s.width >= 1.0 && s.height >= 1.0 && scale > 0.0 { Some((s.width, s.height, scale)) } else { None }
+    }
+
+    /// Reconcile `Win`'s pixel size, backing scale, grid, and `CAMetalLayer` with the live view.
+    /// Guarantees rendered pixels and mouse coordinates stay 1:1 after tab switches, tab bar changes,
+    /// hidden resizes, or display scale transitions. Returns `true` if anything drifted.
+    fn sync_geometry(&mut self) -> bool {
+        let Some((w, h, scale)) = self.live_geometry() else { return false };
+        if geometry_needs_refit(self.px, self.scale, (w, h), scale).is_some() {
+            self.refit(w, h, scale);
+            return true;
+        }
+        let mut drifted = false;
+        if self.rend.layer.contentsScale() != self.scale {
+            self.rend.layer.setContentsScale(self.scale);
+            drifted = true;
+        }
+        if !self.shrunk {
+            let want = NSSize::new(self.px.0, self.px.1);
+            if self.rend.layer.drawableSize() != want {
+                self.rend.layer.setDrawableSize(want);
+                self.term.mark_all_dirty();
+                drifted = true;
+            }
+        }
+        drifted
+    }
+
+    /// Redraw because the window just became key/main, resized, changed screens, or changed occlusion.
+    fn redraw_on_show(&mut self) {
+        self.show_retries = 0;
+        let force = self.window.isKeyWindow() && self.window.isVisible();
+        let presented = self.redraw_inner(force);
+        if !presented {
+            if self.window.isVisible() { self.schedule_show_retry(); }
+        } else if force && !self.window.occlusionState().contains(NSWindowOcclusionState::Visible) {
+            // AppKit may still finish tab-switch layout/backing updates on the next turn; check once.
+            self.show_retries = 3;
+            self.schedule_show_retry();
+        }
+    }
+
+    fn redraw_inner(&mut self, force: bool) -> bool {
         self.last_draw = std::time::Instant::now();
         self.ensure_blink();
         // Before `set_agent` below can release the claim: did this window count as working so far?
@@ -693,23 +751,28 @@ impl Win {
         }
         // A hidden tab or minimized window isn't drawn: nothing would show it, and the rows stay
         // dirty so the next visible frame catches up. (Output keeps being parsed.)
-        if !force && !self.window.occlusionState().contains(NSWindowOcclusionState::Visible) {
+        let visible = self.window.occlusionState().contains(NSWindowOcclusionState::Visible);
+        if !visible && !(force && self.window.isVisible()) {
             // A hidden tab shouldn't pin two full-size screen buffers: shrink its drawable pool to
-            // 1x1 (acquiring one drawable makes the layer reallocate). The next visible frame
-            // restores the size and redraws everything.
-            if !self.shrunk && self.frames > 0 {
+            // 1x1 (acquiring one drawable makes the layer reallocate). Never shrink the key window
+            // (occlusionState can lag briefly during a native tab switch).
+            if !self.window.isKeyWindow() && !self.shrunk && self.frames > 0 {
                 self.shrunk = true;
                 self.rend.layer.setDrawableSize(NSSize::new(1.0, 1.0));
                 drop(self.rend.layer.nextDrawable());
             }
-            return;
+            return false;
         }
-        if self.shrunk {
-            self.shrunk = false;
-            self.rend.layer.setDrawableSize(NSSize::new(self.px.0, self.px.1));
+        // Always sync against live view bounds & backing scale before acquiring a drawable so a
+        // hidden resize, tab bar appearance, or display change can never stretch/blur glyphs.
+        self.sync_geometry();
+        let want_size = NSSize::new(self.px.0, self.px.1);
+        if self.shrunk || self.rend.layer.drawableSize() != want_size || self.rend.layer.contentsScale() != self.scale {
+            self.rend.layer.setContentsScale(self.scale);
+            self.rend.layer.setDrawableSize(want_size);
+            self.term.mark_all_dirty();
         }
         self.offset = self.offset.min(self.term.scrollback.len());
-        self.drawn = (self.term.scrolled_total, self.offset);
         let bar = self.search_bar();
         let (hits, cur_hit): (&[Hit], _) = match &self.search {
             Some(sr) => (&sr.hits, (!sr.hits.is_empty()).then_some(sr.cur)),
@@ -724,13 +787,23 @@ impl Win {
             hits, cur_hit, bar: &bar, font_pt: self.font_pt,
             cursor_shape: self.cursor_look().0, cursor_on: !self.cursor_look().1 || self.blink_on,
         };
-        self.frames += 1;
         let (rend, term, px, scale) = (&mut self.rend, &mut self.term, self.px, self.scale);
-        with_gpu(|g| g.render(rend, term, px, scale, &vp));
+        let presented = with_gpu(|g| g.render(rend, term, px, scale, &vp)).unwrap_or(false);
+        if presented {
+            self.shrunk = false;
+            self.show_retries = 0;
+            self.drawn = (self.term.scrolled_total, self.offset);
+            self.frames += 1;
+        } else {
+            // Drawable wasn't ready or had a stale size: keep `drawn` and `shrunk` honest and retry.
+            self.term.mark_all_dirty();
+            self.schedule_show_retry();
+        }
         // Stamp the END of the frame: render blocks on the display (nextDrawable), and counting
         // that time would let the next frame start immediately, so a flood would never get a
         // stretch of unblocked draining and the child would stall on a full PTY buffer.
         self.last_draw = std::time::Instant::now();
+        presented
     }
 
     fn sel_range(&self, s: &Selection) -> (Pos, Pos) { sel_range(&self.term, s) }
@@ -784,8 +857,8 @@ impl Win {
         };
         if pt == self.font_pt { return; }
         self.font_pt = pt;
-        let (w, h) = (self.px.0 / self.scale, self.px.1 / self.scale);
-        self.resize(w, h, self.scale);
+        let (w, h, scale) = self.live_geometry().unwrap_or((self.px.0 / self.scale, self.px.1 / self.scale, self.scale));
+        self.resize(w, h, scale);
     }
 
     /// Cmd+K: clear scrollback and screen, keeping the current prompt.
@@ -1288,14 +1361,24 @@ define_class!(
         fn set_frame_size(&self, size: NSSize) {
             let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
             let scale = self.window().map(|w| w.backingScaleFactor()).unwrap_or(2.0);
-            self.with(|st| st.resize(size.width, size.height, scale));
+            if size.width >= 1.0 && size.height >= 1.0 && scale > 0.0 {
+                self.with(|st| st.resize(size.width, size.height, scale));
+            }
+        }
+
+        #[unsafe(method(layout))]
+        fn layout_view(&self) {
+            let _: () = unsafe { msg_send![super(self), layout] };
+            self.with(|st| if st.sync_geometry() { st.redraw(); });
         }
 
         #[unsafe(method(viewDidChangeBackingProperties))]
         fn backing_changed(&self) {
             let b = self.bounds();
             let scale = self.window().map(|w| w.backingScaleFactor()).unwrap_or(2.0);
-            self.with(|st| st.resize(b.size.width, b.size.height, scale));
+            if b.size.width >= 1.0 && b.size.height >= 1.0 && scale > 0.0 {
+                self.with(|st| st.resize(b.size.width, b.size.height, scale));
+            }
         }
 
         // ---- keyboard ----
@@ -1600,6 +1683,10 @@ impl TermView {
 
     /// kind: 0 = down, 1 = drag, 2 = up
     fn mouse(&self, e: &NSEvent, btn: u8, kind: u8) {
+        if kind == 0 {
+            // If geometry or drawable drifted while hidden, resync before mapping the click.
+            self.with(|st| if st.sync_geometry() || st.shrunk { st.redraw_inner(st.window.isVisible()); });
+        }
         let (row, col) = self.cell_of(e);
         let mods = e.modifierFlags();
         let clicks = e.clickCount();
@@ -1711,6 +1798,34 @@ define_class!(
                 w.blink_on = true;
                 if w.term.focus_events { let _ = w.pty.write_all(b"\x1b[O"); }
                 w.redraw();
+            });
+        }
+
+        #[unsafe(method(windowDidBecomeMain:))]
+        fn window_became_main(&self, _n: &NSNotification) {
+            with_win(self.ivars().get(), |w| w.redraw_on_show());
+        }
+
+        #[unsafe(method(windowDidResize:))]
+        fn window_resized(&self, _n: &NSNotification) {
+            with_win(self.ivars().get(), |w| {
+                if w.sync_geometry() { w.redraw_on_show(); }
+            });
+        }
+
+        #[unsafe(method(windowDidChangeBackingProperties:))]
+        fn window_backing_changed(&self, _n: &NSNotification) {
+            with_win(self.ivars().get(), |w| {
+                w.sync_geometry();
+                w.redraw_on_show();
+            });
+        }
+
+        #[unsafe(method(windowDidChangeScreen:))]
+        fn window_screen_changed(&self, _n: &NSNotification) {
+            with_win(self.ivars().get(), |w| {
+                w.sync_geometry();
+                w.redraw_on_show();
             });
         }
 
@@ -2270,6 +2385,7 @@ fn open_window(mtm: MainThreadMarker, mode: Open, explicit_profile: Option<Optio
         last_draw: std::time::Instant::now(), last_input: None, draw_pending: false, sync_wait: false, blink_on: true, blink_pending: false, agent: AgentState::None, agent_unseen: false, tab_number: None,
         autoscroll: 0, autoscroll_pending: false, drag_col: 0,
         marked: String::new(), preedit: Vec::new(), frames: 0, shrunk: false,
+        show_retry_pending: false, show_retries: 0,
     }));
     unsafe { dispatch_resume(src) };
 
@@ -2290,7 +2406,10 @@ fn open_window(mtm: MainThreadMarker, mode: Open, explicit_profile: Option<Optio
         st.update_badge();
         st.update_accent_bar();
         st.update_agent_dot();
-        st.resize(w, h, scale);
+        // Use the live post-tab-bar bounds and backing scale (not the pre-tab-bar `(w, h, scale)`):
+        // adding the second tab shrinks the content view by the tab bar height (~28pt).
+        let (lw, lh, lscale) = st.live_geometry().unwrap_or((w, h, scale));
+        st.refit(lw, lh, lscale);
         st.redraw_inner(true);
     });
     refresh_tab_numbers(mtm);
@@ -2386,6 +2505,14 @@ extern "C" fn run_script_step(_: *mut c_void) {
     if SCRIPT.with(|s| !s.borrow().is_empty()) {
         unsafe { dispatch_after_f(dispatch_time(0, 500_000_000), &_dispatch_main_q, std::ptr::null_mut(), run_script_step); }
     }
+}
+
+/// Decide whether `Win` must refit for a live `(bounds, scale)` change.
+/// Ignores transient degenerate frames (`< 1pt` or non-positive scale).
+fn geometry_needs_refit(cur_px: (f64, f64), cur_scale: f64, bounds: (f64, f64), scale: f64) -> Option<(f64, f64)> {
+    if bounds.0 < 1.0 || bounds.1 < 1.0 || scale <= 0.0 { return None; }
+    let want = ((bounds.0 * scale).max(1.0).round(), (bounds.1 * scale).max(1.0).round());
+    (want != cur_px || scale != cur_scale).then_some(want)
 }
 
 pub fn run(initial_profile: Option<String>) {
@@ -2860,6 +2987,27 @@ mod tmux_tests {
         borrowed(split_agent_title("sess:0:bash - \"\u{2810} Claude Code"), NoAgent, "sess:0:bash - \"\u{2810} Claude Code");
         borrowed(split_agent_title("sess:0:bash - \u{2810} Claude Code"), NoAgent, "sess:0:bash - \u{2810} Claude Code");
         borrowed(split_agent_title("sess:0:bash - \"Claude Code\" "), NoAgent, "sess:0:bash - \"Claude Code\" ");
+    }
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::geometry_needs_refit;
+
+    #[test]
+    fn geometry_needs_refit_detects_tab_bar_resize_scale_and_ignores_degenerate() {
+        // Exact match -> no refit.
+        assert_eq!(geometry_needs_refit((1600.0, 1200.0), 2.0, (800.0, 600.0), 2.0), None);
+        // Tab bar appeared (28pt height drop) -> must refit.
+        assert_eq!(geometry_needs_refit((1600.0, 1200.0), 2.0, (800.0, 572.0), 2.0), Some((1600.0, 1144.0)));
+        // Display scale changed (2x -> 1x) even if pixel count matched -> must refit.
+        assert_eq!(geometry_needs_refit((1600.0, 1200.0), 2.0, (1600.0, 1200.0), 1.0), Some((1600.0, 1200.0)));
+        // Display scale changed (1x -> 2x) at same point bounds -> must refit.
+        assert_eq!(geometry_needs_refit((800.0, 600.0), 1.0, (800.0, 600.0), 2.0), Some((1600.0, 1200.0)));
+        // Transient 0x0 or sub-1pt layout frames are ignored.
+        assert_eq!(geometry_needs_refit((1600.0, 1200.0), 2.0, (0.0, 0.0), 2.0), None);
+        assert_eq!(geometry_needs_refit((1600.0, 1200.0), 2.0, (800.0, 0.5), 2.0), None);
+        assert_eq!(geometry_needs_refit((1600.0, 1200.0), 2.0, (800.0, 600.0), 0.0), None);
     }
 }
 

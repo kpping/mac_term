@@ -200,6 +200,15 @@ impl Renderer {
     }
 }
 
+/// Does the Metal drawable's actual pixel size match the viewport we are about to render?
+/// A mismatch (e.g. a leftover 1x1 or pre-resize drawable) would be stretched by CoreAnimation,
+/// blurring glyphs and shifting them relative to mouse coordinates.
+pub(crate) fn drawable_matches_vp(tex_px: (usize, usize), vp_px: (f64, f64)) -> bool {
+    tex_px.0 > 0 && tex_px.1 > 0
+        && tex_px.0 == vp_px.0.max(1.0).round() as usize
+        && tex_px.1 == vp_px.1.max(1.0).round() as usize
+}
+
 impl Gpu {
     pub fn new() -> Option<Gpu> {
         let device = MTLCreateSystemDefaultDevice()?;
@@ -370,17 +379,18 @@ impl Gpu {
         reset
     }
 
-    pub fn render(&mut self, r: &mut Renderer, term: &mut Term, vp_px: (f64, f64), scale: f64, vp: &ViewParams) {
+    /// Render a frame. Returns `true` only when a drawable matching `vp_px` was actually committed.
+    pub fn render(&mut self, r: &mut Renderer, term: &mut Term, vp_px: (f64, f64), scale: f64, vp: &ViewParams) -> bool {
         // This window's theme with its program-set colors on top; nothing is shared between windows.
         let colors = FrameColors::from_term(term);
         if r.colors_gen != term.colors_gen {
             r.colors_gen = term.colors_gen;
             term.mark_all_dirty();
         }
-        self.render_inner(r, term, &colors, vp_px, scale, vp);
+        self.render_inner(r, term, &colors, vp_px, scale, vp)
     }
 
-    fn render_inner(&mut self, r: &mut Renderer, term: &mut Term, colors: &FrameColors, vp_px: (f64, f64), scale: f64, vp: &ViewParams) {
+    fn render_inner(&mut self, r: &mut Renderer, term: &mut Term, colors: &FrameColors, vp_px: (f64, f64), scale: f64, vp: &ViewParams) -> bool {
         let si = self.set_index(scale, vp.font_pt);
         let n = term.cols * term.rows;
         let generation = self.sets[si].generation;
@@ -422,19 +432,23 @@ impl Gpu {
         if r.bufs[r.frame].is_none() {
             r.bufs[r.frame] = self.device.newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared);
         }
-        let Some(buf) = r.bufs[r.frame].clone() else { return };
+        let Some(buf) = r.bufs[r.frame].clone() else { return false };
         unsafe { std::ptr::copy_nonoverlapping(r.shadow.as_ptr() as *const u8, buf.contents().as_ptr().cast(), bytes) };
 
-        let Some(drawable) = r.layer.nextDrawable() else { return };
+        let Some(drawable) = r.layer.nextDrawable() else { return false };
+        let tex = drawable.texture();
+        // Never present a stale-sized drawable (e.g. a leftover 1x1 or pre-resize texture): drop it
+        // so the caller retries once CAMetalLayer hands back a drawable at the exact viewport size.
+        if !drawable_matches_vp((tex.width(), tex.height()), vp_px) { return false; }
         let pass = MTLRenderPassDescriptor::new();
         let att = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
-        att.setTexture(Some(&drawable.texture()));
+        att.setTexture(Some(&tex));
         att.setLoadAction(MTLLoadAction::Clear);
         att.setStoreAction(MTLStoreAction::Store);
         let (cr, cg, cb) = (colors.bg >> 16 & 255, colors.bg >> 8 & 255, colors.bg & 255);
         att.setClearColor(MTLClearColor { red: cr as f64 / 255.0, green: cg as f64 / 255.0, blue: cb as f64 / 255.0, alpha: 1.0 });
-        let Some(cmd) = self.queue.commandBuffer() else { return };
-        let Some(enc) = cmd.renderCommandEncoderWithDescriptor(&pass) else { return };
+        let Some(cmd) = self.queue.commandBuffer() else { return false };
+        let Some(enc) = cmd.renderCommandEncoderWithDescriptor(&pass) else { return false };
         enc.setRenderPipelineState(&self.pipeline);
         let set = &self.sets[si];
         let pad = pad_px(scale);
@@ -457,6 +471,21 @@ impl Gpu {
         enc.endEncoding();
         cmd.presentDrawable(ProtocolObject::from_ref(&*drawable));
         cmd.commit();
+        true
+    }
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::drawable_matches_vp;
+
+    #[test]
+    fn drawable_size_must_match_viewport_pixels() {
+        assert!(drawable_matches_vp((1600, 1200), (1600.0, 1200.0)));
+        assert!(!drawable_matches_vp((1, 1), (1600.0, 1200.0)), "shrunk 1x1 drawable must be rejected");
+        assert!(!drawable_matches_vp((1600, 1144), (1600.0, 1200.0)), "28pt tab-bar mismatch must be rejected");
+        assert!(!drawable_matches_vp((800, 600), (1600.0, 1200.0)), "1x vs 2x scale mismatch must be rejected");
+        assert!(!drawable_matches_vp((0, 0), (1.0, 1.0)));
     }
 }
 
