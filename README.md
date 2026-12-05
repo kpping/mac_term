@@ -116,10 +116,166 @@ reported on stderr and ignored.
 | `cursor_blink` | `false` | Blink the cursor (only while the window is focused; no timer otherwise) |
 | `cursor_color` | `default` | Cursor color; `default` swaps the cell's colors (block) or uses the foreground (bar, underline) |
 | `cursor_text` | `default` | Text color under a block cursor when `cursor_color` is set |
+| `term` | `xterm-256color` | `TERM` for the shell. mTerm warns on stderr at startup if no terminfo entry with this name is found |
+| `option_arrows` | `word` | What Option+Left/Right send: `word` (`ESC b` / `ESC f`, word jump in zsh and readline) or `xterm` (`CSI 1;3 D` / `CSI 1;3 C`, e.g. to resize tmux panes with `prefix M-Left`) |
+| `ctrl_tab_to_terminal` | `false` | Always send Ctrl+Tab / Ctrl+Shift+Tab to the program instead of switching tabs. Without it they go to the program only while it has asked for extended keys (tmux `extended-keys`, Kitty keyboard mode, `modifyOtherKeys`) |
+| `notifications` | `true` | Ring the bell and bounce the Dock icon when a program in an unfocused window sends `OSC 9;<message>` or `OSC 777;notify;<title>;<body>` (at most one every two seconds) |
 | `color0` ... `color15` | iTerm2-like | ANSI palette |
 
 The defaults copy the author's iTerm2 dark profile. Find highlight colors and the light-on-dark
 text weight (`gamma`) are still constants in `src/gpu.rs`.
+
+## Terminal profiles
+
+With several projects (or several AI agents) open at once, a different look per project keeps you
+from typing a prompt into the wrong window. A profile is a named set of overrides on top of the
+global settings: colors, cursor, font size, a corner badge and a tab accent. It switches on its own
+when a window opens in, or `cd`s into, a project folder.
+
+```ini
+# Global settings come first.
+font = Monaco
+font_size = 12
+background = #15191f
+
+[profile.mterm]
+match_cwd = ~/programming/mac_terminal
+cwd = ~/programming/mac_terminal
+background = #141c24
+cursor_color = #60a5fa
+tab_color = #60a5fa
+badge = mTerm
+
+[profile.api]
+match_cwd = ~/programming/api
+match_cwd = ~/work/api-v2
+background = #1e1620
+tab_color = #f472b6
+badge = API
+badge_color = #f472b6
+```
+
+**Syntax.** `[profile.<name>]` starts a profile; every `key = value` line below it belongs to that
+profile until the next `[` line. Global settings must come **before** the first `[profile.<name>]`
+section: there is no way back to the global section after one. The name is up to 64 bytes, without
+`[`, `]` or control characters, and `default` and `auto` are reserved. A section line that is not a
+valid profile header (`[other]`, `[profile.]`, ...) is reported once on stderr and everything under it
+is ignored until the next `[` line. A profile that appears twice is merged into the first (reported
+once). Global-only keys (`font`, `line_gap`, `padding_x`, `padding_y`, `scrollback`, `option_as_meta`,
+`confirm_close`, `confirm_quit`, `term`, `option_arrows`, `ctrl_tab_to_terminal`, `notifications`)
+are rejected inside a profile, and profile-only keys outside one.
+
+**Profile keys.** Anything not set is inherited from the global settings.
+
+| Key | Meaning |
+| --- | --- |
+| `match_cwd` | Absolute directory (or `~/...`) that selects this profile automatically. Repeat the line for several folders |
+| `cwd` | Where a shell starts for **New Window/Tab with Profile** and `--profile` |
+| `badge` | Faint watermark text in the top-right corner (control characters removed, at most 64 bytes). Hidden while Cmd+F search is open |
+| `badge_color` | `#rrggbb`; `default` or `none` = the profile's foreground. The badge is drawn at low opacity |
+| `tab_color` | `#rrggbb`; `default` or `none` = no accent. Draws a thin pill on the tab and a 2 pt strip along the top of the window (macOS hides the tab bar for a single tab, so the strip is the cue then) |
+| `foreground`, `background`, `selection_background`, `selection_foreground`, `bold_color`, `color0` ... `color15` | Colors, as in the global table |
+| `cursor_style`, `cursor_blink`, `cursor_color`, `cursor_text` | Cursor, as in the global table. `cursor_color = default` also clears a global `cursor_color` for this profile |
+| `font_size` | Points, 4 to 200. Each distinct `(display scale, font_size)` caches its own glyph atlas texture, just like zooming does, so use few distinct sizes. The font family is global |
+
+Programs can still change colors with `OSC 4`, `OSC 10`, `OSC 11`, `OSC 12` and `DECSCUSR`; those
+win over the profile, and switching profile keeps them while palette entries the program never set
+follow the new profile. Color queries and theme change reports (`CSI ? 996 n`, `DECSET 2031`)
+describe the active profile.
+
+**Matching a directory.** `match_cwd` is compared lexically (`.`, `..`, `//` and trailing slashes
+are cleaned up, nothing is read from disk) and per path component, so `~/app` matches `~/app` and
+`~/app/src` but never `~/app2`. Matching is case-sensitive, even on a case-insensitive volume. The
+profile with the longest matching path wins, whatever the order in the file; `match_cwd = ~` is a
+catch-all for everything under your home. On a tie the profile declared first wins. In an Auto
+window, a directory (`OSC 7`) that no profile matches returns the window to the global look.
+Symlinks are not followed while matching; at startup mTerm also adds the resolved form of each
+`match_cwd` that exists (so `/tmp` also matches `/private/tmp`), but a path that resolves the other
+way does not: write the path you `cd` to.
+
+`cd` tracking relies on `OSC 7`, which mTerm's bundled zsh and bash integration sends. It does not
+come from fish, with `MTERM_NO_INTEGRATION=1`, inside `ssh`, or from shells inside tmux panes; use
+`OSC 1337;SetProfile` (below) or the menus there.
+
+**Menus and command line.**
+
+- **Shell > New Window with Profile** and **New Tab with Profile** open a window or tab pinned to
+  the chosen profile (or **Default**, the global look). A profile's `cwd` is the starting directory
+  when that folder exists. The submenus appear when the config has at least one profile.
+- **View > Switch Profile** changes the current window: **Auto (Match Directory)** follows `match_cwd`
+  again, **Default** pins the global look, and a profile name pins that profile. A check mark shows
+  what the window uses (a dash marks the profile Auto currently matched). Pinned windows ignore `cd`.
+- **Cmd+T** in a pinned window opens a tab with the same pinned profile (in the shell's current
+  directory, not the profile's `cwd`), so a project window keeps its tag. A new tab from an Auto
+  window, and Cmd+N, match by directory.
+- `mterm --profile <name>` (or `--profile=<name>`) opens the first window pinned to that profile.
+  It starts a new mTerm process; it does not talk to one that is already running. An unknown name is
+  reported on stderr and the window opens normally. Profile names are matched ASCII
+  case-insensitively.
+- Zoom (Cmd +/-) is kept as an offset from the profile's `font_size`: a window zoomed +2 at 12 pt
+  shows 18 pt after switching to a 16 pt profile. Cmd+0 returns to the profile's own size.
+
+**Setting the profile from a program.** `OSC 1337 ; SetProfile=<name>` (the iTerm2 sequence) pins a
+known profile to the window or tab that receives it, so scripts, shell hooks and agent launchers can
+tag whatever they start. An unknown name does nothing. `SetProfile=default` pins the global look;
+`SetProfile=auto` or an empty `SetProfile=` goes back to following the directory. It does not change
+the working directory and is visual only.
+
+```sh
+printf '\e]1337;SetProfile=api\a'      # pin "api"
+printf '\e]1337;SetProfile=auto\a'     # follow the directory again
+```
+
+tmux drops this sequence unless it is wrapped for passthrough. Add `set -g allow-passthrough on`
+(or `all`) to `~/.tmux.conf`, then wrap it from inside tmux:
+
+```sh
+printf '\ePtmux;\e\e]1337;SetProfile=api\a\e\\'
+```
+
+Inside tmux it tags the whole mTerm window or tab, and the last writer wins.
+
+## tmux
+
+mTerm works as a first-class host for tmux 3.x (including several AI agents in split panes): it
+identifies itself (`TERM_PROGRAM=mterm`, `TERM_PROGRAM_VERSION`, `COLORTERM=truecolor`), answers
+device attribute and size queries (`DA1` advertises left/right margins and rectangular editing, real
+pixel sizes in `TIOCGWINSZ`), supports vertical-split scrolling (`DECSLRM`), rectangle fill and erase,
+the line-drawing character set, insert mode, `modifyOtherKeys` and the Kitty "disambiguate" keyboard
+mode, theme change reports, and draws box-drawing characters without gaps between cells. `OSC 9;4`
+progress shows as a colored dot on the tab and keeps the Mac awake while it is running.
+
+A `~/.tmux.conf` that makes the most of it:
+
+```tmux
+set -g mouse on
+set -g extended-keys on
+# Apps that opt in to extended keys (Claude Code, vim) then receive e.g. a modified Shift+Enter.
+# `extended-keys always` sends raw escape sequences (^[[27;2;13~) to apps that did not opt in,
+# such as bash/readline, so prefer `on`.
+# Lets panes in the background send OSC 9;4 progress, OSC 9 notifications, OSC 52 and titles.
+set -g allow-passthrough all
+set -g set-clipboard on
+set -g focus-events on
+set -g set-titles on
+set -g bell-action any
+# `margins` and `rectfill` are negotiated per client through DA1, so other terminals are unaffected.
+set -as terminal-features ',xterm-256color:RGB:extkeys:usstyle:strikethrough:osc7:progressbar'
+set -as terminal-overrides ',xterm-256color:Se=\E[0 q'
+```
+
+Notes:
+
+- tmux forwards `OSC 9;4` natively only from the active pane. It drops `OSC 9;<message>` and
+  `OSC 777` unless they are wrapped in DCS passthrough (`allow-passthrough all` above). A background
+  pane can always get your attention with a plain bell (`bell-action any`).
+- While tmux has extended keys on, Ctrl+Tab goes to tmux; switch mTerm tabs with Cmd+1...9.
+- To resize panes with `prefix M-Left` / `M-Right`, set `option_arrows = xterm` and give the shell
+  the word-jump keys back: `bindkey '^[[1;3D' backward-word; bindkey '^[[1;3C' forward-word` in
+  zsh, or `"\e[1;3D": backward-word` / `"\e[1;3C": forward-word` in `~/.inputrc`.
+- `DECSET 2026` synchronized updates are held back for at most 250 ms, so a lost "end update" cannot
+  freeze a pane.
+- mTerm has no native split panes or `tmux -CC` control mode (yet).
 
 ## Benchmarks
 

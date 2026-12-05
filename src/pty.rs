@@ -12,13 +12,14 @@ pub struct Pty {
 
 impl Pty {
     /// Start the user's shell, with prompt-mark integration for zsh and bash.
-    pub fn spawn(cols: u16, rows: u16, cwd: Option<&std::path::Path>) -> io::Result<Pty> {
+    /// `xpixel`/`ypixel`: physical text-area size in pixels for TIOCSWINSZ (spec §3.1.2).
+    pub fn spawn(cols: u16, rows: u16, xpixel: u16, ypixel: u16, cwd: Option<&std::path::Path>) -> io::Result<Pty> {
         let plan = crate::integration::plan_default();
-        Self::spawn_with(&plan.program, &plan.argv, &plan.env, cwd, cols, rows)
+        Self::spawn_with(&plan.program, &plan.argv, &plan.env, cwd, cols, rows, xpixel, ypixel)
     }
 
     /// Spawn `program` with an explicit argv (argv[0] first) and extra environment variables.
-    pub fn spawn_with(program: &str, argv: &[String], env: &[(String, String)], cwd: Option<&std::path::Path>, cols: u16, rows: u16) -> io::Result<Pty> {
+    pub fn spawn_with(program: &str, argv: &[String], env: &[(String, String)], cwd: Option<&std::path::Path>, cols: u16, rows: u16, xpixel: u16, ypixel: u16) -> io::Result<Pty> {
         // Prepare everything that allocates BEFORE fork.
         let c_prog = CString::new(program).map_err(|_| io::ErrorKind::InvalidInput)?;
         let c_argv: Vec<CString> = argv.iter().map(|a| CString::new(a.as_str()).unwrap()).collect();
@@ -30,7 +31,37 @@ impl Pty {
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
         let cwd = cwd.map(|p| p.to_path_buf()).or(home);
         let c_cwd = cwd.and_then(|p| CString::new(p.as_os_str().as_encoded_bytes()).ok());
-        let ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
+        // TERM comes from the config; build every string before fork.
+        let c_term = CString::new(crate::config::get().term.as_str()).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let c_version = CString::new(env!("CARGO_PKG_VERSION")).map_err(|_| io::ErrorKind::InvalidInput)?;
+        // The child's whole environment, built here: after fork only async-signal-safe calls are allowed
+        // (setenv allocates and could deadlock on a malloc lock held by another thread at fork time).
+        use std::os::unix::ffi::OsStrExt;
+        let mut vars: Vec<(Vec<u8>, Vec<u8>)> = std::env::vars_os()
+            .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec())).collect();
+        let mut set = |k: &[u8], v: &[u8], only_if_missing: bool| {
+            match vars.iter_mut().find(|(ek, _)| ek == k) {
+                Some(_) if only_if_missing => {}
+                Some(e) => e.1 = v.to_vec(),
+                None => vars.push((k.to_vec(), v.to_vec())),
+            }
+        };
+        set(b"TERM", c_term.to_bytes(), false);
+        set(b"COLORTERM", b"truecolor", false);
+        set(b"TERM_PROGRAM", b"mterm", false);
+        set(b"TERM_PROGRAM_VERSION", c_version.to_bytes(), false);
+        set(b"LANG", b"en_US.UTF-8", true);
+        for (k, v) in &c_env { set(k.to_bytes(), v.to_bytes(), false); }
+        let c_vars: Vec<CString> = vars.into_iter().filter_map(|(mut k, v)| {
+            k.push(b'='); k.extend_from_slice(&v); CString::new(k).ok()
+        }).collect();
+        let mut c_envp: Vec<*const libc::c_char> = c_vars.iter().map(|a| a.as_ptr()).collect();
+        c_envp.push(std::ptr::null());
+        let mut sa_dfl: libc::sigaction = unsafe { std::mem::zeroed() };
+        sa_dfl.sa_sigaction = libc::SIG_DFL;
+        unsafe { libc::sigemptyset(&mut sa_dfl.sa_mask) };
+        sa_dfl.sa_flags = 0;
+        let ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: xpixel, ws_ypixel: ypixel };
         let mut fd: RawFd = -1;
         let pid = unsafe {
             libc::forkpty(&mut fd, std::ptr::null_mut(), std::ptr::null_mut(), &ws as *const _ as *mut _)
@@ -38,16 +69,12 @@ impl Pty {
         match pid {
             -1 => Err(io::Error::last_os_error()),
             0 => unsafe {
-                libc::setenv(c"TERM".as_ptr(), c"xterm-256color".as_ptr(), 1);
-                libc::setenv(c"COLORTERM".as_ptr(), c"truecolor".as_ptr(), 1);
-                libc::setenv(c"LANG".as_ptr(), c"en_US.UTF-8".as_ptr(), 0);
-                for (k, v) in &c_env { libc::setenv(k.as_ptr(), v.as_ptr(), 1); }
                 if let Some(d) = &c_cwd { libc::chdir(d.as_ptr()); }
                 // The app ignores SIGCHLD to auto-reap; ignored signals survive exec, so undo it.
-                libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+                libc::sigaction(libc::SIGCHLD, &sa_dfl, std::ptr::null_mut());
                 // Rust ignores SIGPIPE at startup; restore it so `yes | head` ends silently.
-                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-                libc::execv(c_prog.as_ptr(), c_ptrs.as_ptr());
+                libc::sigaction(libc::SIGPIPE, &sa_dfl, std::ptr::null_mut());
+                libc::execve(c_prog.as_ptr(), c_ptrs.as_ptr(), c_envp.as_ptr());
                 libc::_exit(127)
             },
             pid => {
@@ -114,8 +141,8 @@ impl Pty {
 
     pub fn release_fd(&mut self) -> RawFd { self.owns_fd = false; self.fd }
 
-    pub fn resize(&self, cols: u16, rows: u16) {
-        let ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
+    pub fn resize(&self, cols: u16, rows: u16, xpixel: u16, ypixel: u16) {
+        let ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: xpixel, ws_ypixel: ypixel };
         unsafe { libc::ioctl(self.fd, libc::TIOCSWINSZ, &ws) };
     }
 }
@@ -187,7 +214,7 @@ mod tests {
     /// An idle shell has no foreground job; a running command is reported by name.
     #[test]
     fn foreground_job_names_the_running_command() {
-        let pty = Pty::spawn_with("/bin/sh", &["sh".to_string()], &[], None, 40, 5).unwrap();
+        let pty = Pty::spawn_with("/bin/sh", &["sh".to_string()], &[], None, 40, 5, 0, 0).unwrap();
         let wait = |want: bool| {
             for _ in 0..100 {
                 if pty.foreground_job().is_some() == want { return; }
@@ -234,7 +261,7 @@ mod tests {
     /// Real shell on a real PTY: multilingual text must round-trip through the parser into the grid.
     #[test]
     fn shell_roundtrip_thai_cjk() {
-        let pty = Pty::spawn(60, 10, None).unwrap();
+        let pty = Pty::spawn(60, 10, 0, 0, None).unwrap();
         let mut term = Term::new(60, 10, 100);
         let mut parser = vte::Parser::new();
         pty.write_all("printf 'OUT:%s\\n' 'ที่นี่ 日本語 中文'\r".as_bytes()).unwrap();
@@ -264,7 +291,7 @@ mod tests {
     #[test]
     fn child_has_default_sigpipe() {
         let argv = ["sh".to_string(), "-c".to_string(), "yes | head -n 1; echo DONE".to_string()];
-        let pty = Pty::spawn_with("/bin/sh", &argv, &[], None, 80, 10).unwrap();
+        let pty = Pty::spawn_with("/bin/sh", &argv, &[], None, 80, 10, 0, 0).unwrap();
         let mut out = Vec::new();
         let mut buf = [0u8; 4096];
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
@@ -283,12 +310,12 @@ mod tests {
 
     /// Real zsh + resizes: SIGWINCH makes zsh redraw its prompt; earlier output must survive.
     #[test]
-    fn zsh_resize_keeps_history() { resize_keeps_history(Pty::spawn_with("/bin/zsh", &["zsh".into()], &[], None, 40, 10).unwrap(), 600, "PS1='$ '; "); }
+    fn zsh_resize_keeps_history() { resize_keeps_history(Pty::spawn_with("/bin/zsh", &["zsh".into()], &[], None, 40, 10, 0, 0).unwrap(), 600, "PS1='$ '; "); }
 
     /// Same check with your own login shell and rc files. cargo test --release login_shell -- --ignored
     #[test]
     #[ignore]
-    fn login_shell_resize_keeps_history() { resize_keeps_history(Pty::spawn(40, 10, None).unwrap(), 3000, ""); }
+    fn login_shell_resize_keeps_history() { resize_keeps_history(Pty::spawn(40, 10, 0, 0, None).unwrap(), 3000, ""); }
 
     fn resize_keeps_history(pty: Pty, startup_ms: u64, prelude: &str) {
         let mut term = Term::new(40, 10, 1000);
@@ -315,7 +342,7 @@ mod tests {
         };
         assert!(missing(&term).is_empty(), "before resize: {:?}\n{}", missing(&term), all(&term));
         for (c, r) in [(30, 10), (20, 6), (50, 12), (15, 8), (60, 10), (25, 4), (80, 24)] {
-            pty.resize(c, r);
+            pty.resize(c, r, 0, 0);
             term.resize(c as usize, r as usize);
             pump(&mut term, 500);
             let m = missing(&term);
@@ -337,7 +364,7 @@ mod tests {
         assert!(plan.integration.is_some(), "{shell}: integration not applied");
         let mut env = plan.env.clone();
         env.push(("HOME".into(), tmp.to_string_lossy().into_owned()));
-        let pty = Pty::spawn_with(&plan.program, &plan.argv, &env, None, 40, 10).unwrap();
+        let pty = Pty::spawn_with(&plan.program, &plan.argv, &env, None, 40, 10, 0, 0).unwrap();
         let mut term = Term::new(40, 10, 1000);
         let mut parser = vte::Parser::new();
         let mut buf = [0u8; 8192];
@@ -371,7 +398,7 @@ mod tests {
         check(&term, "before resize");
         let control = std::env::var_os("MTERM_TEST_IGNORE_MARKS").is_some();
         for (c, r) in [(30, 10), (14, 6), (50, 12), (9, 8), (60, 10), (25, 4), (80, 24), (12, 5), (40, 10)] {
-            pty.resize(c, r);
+            pty.resize(c, r, 0, 0);
             if control { term.at_prompt = false; } // control run: behave as if marks were absent
             term.resize(c as usize, r as usize);
             pump(&mut term, 400);
@@ -399,7 +426,7 @@ mod real_env {
     fn real_login_shell_injection() {
         let plan = crate::integration::plan_default();
         println!("integration: {:?}, program {}", plan.integration, plan.program);
-        let pty = Pty::spawn(80, 24, None).unwrap();
+        let pty = Pty::spawn(80, 24, 0, 0, None).unwrap();
         let mut term = Term::new(80, 24, 1000);
         let mut parser = vte::Parser::new();
         let mut buf = [0u8; 8192];
@@ -418,5 +445,223 @@ mod real_env {
         let first = term.scrolled_total - term.scrollback.len() as u64;
         let txt = term.text_range((first, 0), (term.scrolled_total + 23, 79));
         for l in txt.lines().filter(|l| l.contains("ZDOTDIR=") || l.contains("➜") || l.contains("%") || l.contains("$")) { println!("SCREEN: {l}"); }
+    }
+}
+
+/// Phase 2 (RED) tests: physical pixel size, child environment, and a real `tmux` round trip
+/// (`.workflow/spec.md` §3.1.1, §3.1.2, §6.5).
+#[cfg(test)]
+mod tmux_tests {
+    use super::*;
+    use crate::term::Term;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    fn winsize(fd: RawFd) -> (u16, u16, u16, u16) {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        let r = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) };
+        assert_eq!(r, 0, "TIOCGWINSZ failed: {}", io::Error::last_os_error());
+        (ws.ws_col, ws.ws_row, ws.ws_xpixel, ws.ws_ypixel)
+    }
+
+    #[test]
+    fn pty_sets_pixel_winsize() {
+        let pty = Pty::spawn_with("/bin/sh", &["sh".to_string()], &[], None, 40, 5, 321, 123).unwrap();
+        assert_eq!(winsize(pty.fd), (40, 5, 321, 123), "spawn_with must pass the pixel size to forkpty");
+        pty.resize(60, 20, 600, 400);
+        assert_eq!(winsize(pty.fd), (60, 20, 600, 400), "resize must pass the pixel size to TIOCSWINSZ");
+        // A zoom changes the cell size but not the grid: the pixels alone must update.
+        pty.resize(60, 20, 720, 460);
+        assert_eq!(winsize(pty.fd), (60, 20, 720, 460));
+        pty.resize(1, 1, u16::MAX, u16::MAX);
+        assert_eq!(winsize(pty.fd), (1, 1, u16::MAX, u16::MAX));
+        // The shell-integration entry point forwards it too.
+        let pty = Pty::spawn(80, 24, 640, 384, None).unwrap();
+        assert_eq!(winsize(pty.fd), (80, 24, 640, 384));
+        // And the child sees the same grid.
+        let argv = ["sh".to_string(), "-c".to_string(), "stty size".to_string()];
+        let pty = Pty::spawn_with("/bin/sh", &argv, &[], None, 33, 7, 330, 112).unwrap();
+        let out = read_until(&pty, "\n", Duration::from_secs(5));
+        assert!(out.contains("7 33"), "stty size said {out:?}");
+    }
+
+    fn read_until(pty: &Pty, needle: &str, within: Duration) -> String {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        let deadline = Instant::now() + within;
+        while !String::from_utf8_lossy(&out).contains(needle) && Instant::now() < deadline {
+            match pty.read(&mut buf) { Ok(n) => out.extend_from_slice(&buf[..n]), Err(_) => break }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// §3.1.1: TERM comes from the config, COLORTERM / TERM_PROGRAM / TERM_PROGRAM_VERSION are always set.
+    #[test]
+    fn child_environment_identifies_mterm() {
+        let script = "printf 'ENV<%s|%s|%s|%s>' \"$TERM\" \"$COLORTERM\" \"$TERM_PROGRAM\" \"$TERM_PROGRAM_VERSION\"";
+        let argv = ["sh".to_string(), "-c".to_string(), script.to_string()];
+        let pty = Pty::spawn_with("/bin/sh", &argv, &[], None, 80, 10, 0, 0).unwrap();
+        let out = read_until(&pty, ">", Duration::from_secs(5));
+        let want = format!("ENV<{}|truecolor|mterm|{}>", crate::config::get().term, env!("CARGO_PKG_VERSION"));
+        assert!(out.contains(&want), "expected {want:?} in {out:?}");
+    }
+
+    // ------------------------------------------------------------------ real tmux
+
+    fn find_tmux() -> Option<std::path::PathBuf> {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        for d in std::env::split_paths(&path) {
+            let p = d.join("tmux");
+            if p.is_file() { return Some(p); }
+        }
+        let p = std::path::PathBuf::from("/opt/homebrew/bin/tmux");
+        p.is_file().then_some(p)
+    }
+
+    /// A private tmux server (own socket). Dropping it always runs `kill-server`, within 5 seconds.
+    struct Server { tmux: std::path::PathBuf, sock: String }
+    impl Server {
+        fn command(&self) -> Command {
+            let mut c = Command::new(&self.tmux);
+            c.env_remove("TMUX").env_remove("TMUX_PANE").args(["-L", &self.sock]);
+            c
+        }
+        /// Run a tmux command against this server; stdout, with a 5 second deadline.
+        fn run(&self, args: &[&str]) -> String {
+            let mut child = self.command().args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("run tmux");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match child.try_wait().expect("wait tmux") {
+                    Some(_) => break,
+                    None if Instant::now() > deadline => { let _ = child.kill(); break; }
+                    None => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            let out = child.wait_with_output().expect("tmux output");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+    }
+    impl Drop for Server {
+        fn drop(&mut self) {
+            // tmux leaves its socket file behind when it is killed: remember where it is, then remove it.
+            let socket = self.run(&["display-message", "-p", "#{socket_path}"]);
+            if let Ok(mut child) = self.command().arg("kill-server").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    if matches!(child.try_wait(), Ok(Some(_))) { break; }
+                    if Instant::now() > deadline { let _ = child.kill(); let _ = child.wait(); break; }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            if socket.ends_with(&self.sock) { let _ = std::fs::remove_file(&socket); }
+        }
+    }
+
+    fn row_text(t: &Term, r: usize) -> String {
+        t.grid[r].cells.iter().filter(|c| c.attrs & crate::term::WIDE_CONT == 0).map(|c| c.ch).collect::<String>().trim_end().to_string()
+    }
+    fn screen(t: &Term) -> String { (0..t.rows).map(|r| row_text(t, r)).collect::<Vec<_>>().join("\n") }
+    /// A column that holds `│` on each of the first `rows` rows (a vertical pane border).
+    fn border_col(t: &Term, rows: usize) -> Option<usize> {
+        (0..t.cols).find(|&c| (0..rows).all(|r| t.grid[r].cells[c].ch == '│'))
+    }
+
+    /// A PTY, the terminal emulator fed from it, and the loop that answers its queries like the app does.
+    struct Session { pty: Pty, term: Term, parser: vte::Parser, buf: Vec<u8>, alive: bool }
+    impl Session {
+        fn pump(&mut self, ms: u64) {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end && self.alive {
+                loop {
+                    match self.pty.read(&mut self.buf) {
+                        Ok(0) => break,
+                        Ok(n) => self.parser.advance(&mut self.term, &self.buf[..n]),
+                        Err(_) => { self.alive = false; break }
+                    }
+                }
+                if !self.term.reply.is_empty() { let r = std::mem::take(&mut self.term.reply); let _ = self.pty.write_all(&r); }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        fn wait(&mut self, what: &str, secs: u64, cond: impl Fn(&Term) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(secs);
+            loop {
+                self.pump(25);
+                if cond(&self.term) { return; }
+                assert!(Instant::now() < deadline && self.alive, "timeout waiting for {what}; child alive: {}; screen:\n{}", self.alive, screen(&self.term));
+            }
+        }
+    }
+
+    #[test]
+    fn tmux_real_pty_roundtrip() {
+        let Some(tmux) = find_tmux() else { eprintln!("tmux not found in $PATH or /opt/homebrew/bin: skipping"); return };
+        let sock = format!("mterm-test-{}", std::process::id());
+        let server = Server { tmux: tmux.clone(), sock: sock.clone() }; // its Drop kills the server on every exit path
+        let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        let script = format!("echo MAIN-BEFORE; exec /usr/bin/env -u TMUX -u TMUX_PANE {} -L {} -f /dev/null new-session",
+            quote(&tmux.to_string_lossy()), quote(&sock));
+        let (cols, rows) = (100u16, 30u16);
+        let pty = Pty::spawn_with("/bin/sh", &["sh".to_string(), "-c".to_string(), script], &[("LANG".to_string(), "en_US.UTF-8".to_string())],
+            None, cols, rows, cols * 8, rows * 16).unwrap();
+        let mut term = Term::new(cols as usize, rows as usize, 1000);
+        term.cell_px = (8, 16);
+        let mut s = Session { pty, term, parser: vte::Parser::new(), buf: vec![0u8; 16384], alive: true };
+
+        // --- Attach: tmux draws its status line on the alternate screen.
+        s.wait("the tmux status line", 10, |t| t.on_alt && row_text(t, (rows - 1) as usize).contains("[0]"));
+
+        // --- DA1 must have told tmux the terminal supports margins and rectangular editing.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut features = String::new();
+        while Instant::now() < deadline {
+            s.pump(50);
+            features = server.run(&["display", "-p", "#{client_termfeatures}"]);
+            if features.split(',').any(|f| f == "margins") && features.split(',').any(|f| f == "rectfill") { break; }
+        }
+        let list: Vec<&str> = features.split(',').collect();
+        assert!(list.contains(&"margins"), "DA1 must advertise 21 (margins): client_termfeatures = {features:?}");
+        assert!(list.contains(&"rectfill"), "DA1 must advertise 28 (rectfill): client_termfeatures = {features:?}");
+        assert!(!list.contains(&"sixel"), "DA1 must not advertise sixel: {features:?}");
+
+        // --- Vertical split: a full-height `│` border must be drawn without gaps.
+        server.run(&["split-window", "-h"]);
+        s.wait("the vertical pane border", 10, |t| border_col(t, (rows - 1) as usize).is_some());
+        let border = border_col(&s.term, (rows - 1) as usize).unwrap();
+        assert!((30..70).contains(&border), "the border sits in the middle of the window, not at {border}");
+        assert_eq!(server.run(&["list-panes", "-F", "#{pane_id}"]).lines().count(), 2);
+
+        // --- Resize mid-session: tmux redraws at the new size.
+        s.pty.resize(80, 24, 80 * 8, 24 * 16);
+        s.term.cell_px = (8, 16);
+        s.term.resize(80, 24);
+        s.wait("the redraw after resize", 10, |t| t.rows == 24 && row_text(t, 23).contains("[0]") && border_col(t, 23).is_some());
+        assert_eq!(winsize(s.pty.fd), (80, 24, 640, 384));
+        let term = &s.term;
+        assert!(term.cur_row < term.rows && term.cur_col < term.cols);
+        for (r, row) in term.grid.iter().enumerate() {
+            for (c, cell) in row.cells.iter().enumerate() {
+                if cell.attrs & crate::term::WIDE != 0 { assert!(c + 1 < term.cols && row.cells[c + 1].attrs & crate::term::WIDE_CONT != 0, "orphan WIDE at ({r},{c})"); }
+            }
+        }
+
+        // --- Detach: the main screen comes back exactly as it was, with no tmux state left behind.
+        server.run(&["detach-client"]);
+        s.wait("the client to exit after detach", 10, |t| !t.on_alt);
+        s.pump(300);
+        let term = &s.term;
+        assert!(!term.on_alt);
+        assert_eq!(row_text(term, 0), "MAIN-BEFORE", "the main screen is restored\n{}", screen(term));
+        assert!(screen(term).contains("[detached"), "tmux's exit message lands on the main screen\n{}", screen(term));
+        assert_eq!((term.cols, term.rows), (80, 24));
+        assert!(term.cur_row < term.rows && term.cur_col < term.cols && term.cursor_visible);
+        assert!(!term.left_right_margins, "margins are off again");
+        assert_eq!(term.mouse, crate::term::MouseMode::Off);
+        assert!(!term.bracketed_paste && !term.focus_events && !term.app_cursor && !term.origin);
+        assert_eq!(term.progress, crate::term::ProgressState::None);
+        assert_eq!(term.modify_other_keys, 0);
+        assert_eq!(term.kitty_flags(), 0);
     }
 }

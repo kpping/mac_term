@@ -106,11 +106,6 @@ pub struct Gpu {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     sets: Vec<GlyphSet>,
-    palette: [u32; 256],
-    pub default_fg: u32,
-    pub default_bg: u32,
-    /// Cursor color set by the program (OSC 12) for the window being drawn.
-    cursor_dyn: Option<u32>,
 }
 
 /// Per-window render state: the layer and instance buffers.
@@ -127,9 +122,10 @@ pub struct Renderer {
     colors_gen: u32,
 }
 
-pub fn build_palette() -> [u32; 256] {
+/// The 256-color palette for `ansi`: the 16 given colors, the 6x6x6 cube and the grayscale ramp.
+pub fn build_palette_from(ansi: &[u32; 16]) -> [u32; 256] {
     let mut p = [0u32; 256];
-    p[..16].copy_from_slice(&crate::config::get().ansi);
+    p[..16].copy_from_slice(ansi);
     let lvl = [0, 95, 135, 175, 215, 255u32];
     for i in 0..216 {
         let (r, g, b) = (lvl[i / 36], lvl[(i / 6) % 6], lvl[i % 6]);
@@ -137,6 +133,46 @@ pub fn build_palette() -> [u32; 256] {
     }
     for i in 0..24 { let v = 8 + 10 * i as u32; p[232 + i] = v << 16 | v << 8 | v; }
     p
+}
+
+/// The palette for the global config's ANSI colors (windows build theirs from `Theme::ansi`; tests compare against this).
+#[cfg(test)]
+pub fn build_palette() -> [u32; 256] { build_palette_from(&crate::config::get().ansi) }
+
+/// Everything a frame reads about color, resolved once per frame from the `Term` (`.workflow/spec.md` §4).
+pub(crate) struct FrameColors {
+    pub palette: [u32; 256],
+    pub fg: u32,
+    pub bg: u32,
+    pub bold: u32,
+    pub cursor: Option<u32>,
+    pub cursor_text: Option<u32>,
+    pub sel_bg: u32,
+    pub sel_fg: u32,
+}
+
+impl FrameColors {
+    /// The window's theme with the colors the program set (OSC 4/10/11/12) layered on top.
+    pub(crate) fn from_term(term: &Term) -> FrameColors {
+        FrameColors {
+            palette: term.pal_override.as_deref().copied().unwrap_or(*term.base_palette),
+            fg: term.dyn_fg.unwrap_or(term.theme.foreground),
+            bg: term.dyn_bg.unwrap_or(term.theme.background),
+            bold: term.theme.bold_color,
+            cursor: term.dyn_cursor.or(term.theme.cursor_color),
+            cursor_text: term.theme.cursor_text,
+            sel_bg: term.theme.selection_bg,
+            sel_fg: term.theme.selection_fg,
+        }
+    }
+
+    fn resolve(&self, c: Color, default: u32) -> u32 {
+        match c.0 >> 24 {
+            1 => self.palette[(c.0 & 255) as usize],
+            2 => c.0 & 0xffffff,
+            _ => default,
+        }
+    }
 }
 
 fn make_atlas(device: &Retained<ProtocolObject<dyn MTLDevice>>, size: usize) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
@@ -180,8 +216,6 @@ impl Gpu {
         let pipeline = device.newRenderPipelineStateWithDescriptor_error(&pd).ok()?;
         Some(Gpu {
             device, queue, pipeline, sets: Vec::new(),
-            palette: build_palette(), default_fg: crate::config::get().foreground, default_bg: crate::config::get().background,
-            cursor_dyn: None,
         })
     }
 
@@ -202,14 +236,6 @@ impl Gpu {
     pub fn cell_px(&mut self, scale: f64, pt: f64) -> (usize, usize) {
         let i = self.set_index(scale, pt);
         (self.sets[i].font.cell_w, self.sets[i].font.cell_h)
-    }
-
-    fn resolve(&self, c: Color, default: u32) -> u32 {
-        match c.0 >> 24 {
-            1 => self.palette[(c.0 & 255) as usize],
-            2 => c.0 & 0xffffff,
-            _ => default,
-        }
     }
 
     /// Packed atlas origin for the cluster, rasterizing on a cache miss. The bool means the
@@ -255,8 +281,7 @@ impl Gpu {
         Some((packed, false))
     }
 
-    fn build_row(&mut self, r: &mut Renderer, si: usize, term: &Term, row: usize, cursor: Option<usize>, vp: &ViewParams) -> bool {
-        let cfg = crate::config::get();
+    fn build_row(&mut self, r: &mut Renderer, si: usize, term: &Term, colors: &FrameColors, row: usize, cursor: Option<usize>, vp: &ViewParams) -> bool {
         let mut reset = false;
         let sb = term.scrollback.len();
         let l = sb + row - vp.offset;
@@ -284,24 +309,24 @@ impl Gpu {
             // iTerm "bright bold": bold ANSI 0-7 -> 8-15, bold default text -> white.
             let bold = cell.attrs & BOLD != 0;
             let mut fg = match cell.fg.0 >> 24 {
-                1 if bold && (cell.fg.0 & 255) < 8 => self.palette[(cell.fg.0 & 255) as usize + 8],
-                0 if bold => cfg.bold_color,
-                _ => self.resolve(cell.fg, self.default_fg),
+                1 if bold && (cell.fg.0 & 255) < 8 => colors.palette[(cell.fg.0 & 255) as usize + 8],
+                0 if bold => colors.bold,
+                _ => colors.resolve(cell.fg, colors.fg),
             };
-            let mut bg = self.resolve(cell.bg, self.default_bg);
+            let mut bg = colors.resolve(cell.bg, colors.bg);
             if cell.attrs & INVERSE != 0 { std::mem::swap(&mut fg, &mut bg); }
             let is_cursor = cursor == Some(c);
             if is_cursor && vp.cursor_shape == crate::config::CursorShape::Block {
-                match self.cursor_dyn.or(cfg.cursor_color) {
+                match colors.cursor {
                     None => std::mem::swap(&mut fg, &mut bg),
-                    Some(cc) => { fg = cfg.cursor_text.unwrap_or(bg); bg = cc; }
+                    Some(cc) => { fg = colors.cursor_text.unwrap_or(bg); bg = cc; }
                 }
             }
             if let Some(k) = row_hits.iter().position(|h| !in_bar && c >= h.1 && c <= h.2) {
                 bg = if vp.cur_hit == Some(lo + k) { MATCH_CUR_BG } else { MATCH_BG };
                 fg = MATCH_FG;
             }
-            if selected(c) { bg = cfg.selection_bg; fg = cfg.selection_fg; }
+            if selected(c) { bg = colors.sel_bg; fg = colors.sel_fg; }
             if cell.attrs & DIM != 0 {
                 fg = (((fg >> 16 & 255) * 6 / 10) << 16) | (((fg >> 8 & 255) * 6 / 10) << 8) | ((fg & 255) * 6 / 10);
             }
@@ -346,23 +371,16 @@ impl Gpu {
     }
 
     pub fn render(&mut self, r: &mut Renderer, term: &mut Term, vp_px: (f64, f64), scale: f64, vp: &ViewParams) {
-        // Colors the program set with OSC 4/10/11/12 apply to this window only, so swap them in
-        // for the frame and put the shared ones back afterwards.
-        let saved = (self.palette, self.default_fg, self.default_bg);
-        if let Some(p) = &term.pal_override { self.palette = **p; }
-        if let Some(c) = term.dyn_fg { self.default_fg = c; }
-        if let Some(c) = term.dyn_bg { self.default_bg = c; }
-        self.cursor_dyn = term.dyn_cursor;
+        // This window's theme with its program-set colors on top; nothing is shared between windows.
+        let colors = FrameColors::from_term(term);
         if r.colors_gen != term.colors_gen {
             r.colors_gen = term.colors_gen;
             term.mark_all_dirty();
         }
-        self.render_inner(r, term, vp_px, scale, vp);
-        (self.palette, self.default_fg, self.default_bg) = saved;
-        self.cursor_dyn = None;
+        self.render_inner(r, term, &colors, vp_px, scale, vp);
     }
 
-    fn render_inner(&mut self, r: &mut Renderer, term: &mut Term, vp_px: (f64, f64), scale: f64, vp: &ViewParams) {
+    fn render_inner(&mut self, r: &mut Renderer, term: &mut Term, colors: &FrameColors, vp_px: (f64, f64), scale: f64, vp: &ViewParams) {
         let si = self.set_index(scale, vp.font_pt);
         let n = term.cols * term.rows;
         let generation = self.sets[si].generation;
@@ -386,14 +404,14 @@ impl Gpu {
         for row in 0..term.rows {
             if !term.grid[row].dirty { continue; }
             let cursor = (show_cursor && row == cur.0).then_some(cur.1);
-            reset |= self.build_row(r, si, term, row, cursor, vp);
+            reset |= self.build_row(r, si, term, colors, row, cursor, vp);
             term.grid[row].dirty = false;
         }
         if reset {
             // Atlas overflowed mid-frame: earlier slots were invalidated. Rebuild everything.
             for row in 0..term.rows {
                 let cursor = (show_cursor && row == cur.0).then_some(cur.1);
-                self.build_row(r, si, term, row, cursor, vp);
+                self.build_row(r, si, term, colors, row, cursor, vp);
             }
         }
         r.built_for = Some((si, self.sets[si].generation));
@@ -413,7 +431,7 @@ impl Gpu {
         att.setTexture(Some(&drawable.texture()));
         att.setLoadAction(MTLLoadAction::Clear);
         att.setStoreAction(MTLStoreAction::Store);
-        let (cr, cg, cb) = (self.default_bg >> 16 & 255, self.default_bg >> 8 & 255, self.default_bg & 255);
+        let (cr, cg, cb) = (colors.bg >> 16 & 255, colors.bg >> 8 & 255, colors.bg & 255);
         att.setClearColor(MTLClearColor { red: cr as f64 / 255.0, green: cg as f64 / 255.0, blue: cb as f64 / 255.0, alpha: 1.0 });
         let Some(cmd) = self.queue.commandBuffer() else { return };
         let Some(enc) = cmd.renderCommandEncoderWithDescriptor(&pass) else { return };
@@ -426,7 +444,7 @@ impl Gpu {
             pad: [pad.0 as f32, pad.1 as f32],
             gamma: if scale < 1.5 { 0.45 } else { 0.85 },
             cthick: ((set.font.cell_h as f64 / 14.0).round()).max(1.0) as f32,
-            cursor: { let c = self.cursor_dyn.or(crate::config::get().cursor_color).unwrap_or(self.default_fg);
+            cursor: { let c = colors.cursor.unwrap_or(colors.fg);
                 [(c >> 16 & 255) as f32 / 255.0, (c >> 8 & 255) as f32 / 255.0, (c & 255) as f32 / 255.0, 1.0] },
         };
         unsafe {
@@ -439,5 +457,118 @@ impl Gpu {
         enc.endEncoding();
         cmd.presentDrawable(ProtocolObject::from_ref(&*drawable));
         cmd.commit();
+    }
+}
+
+/// Phase 2 (RED) tests for terminal profiles (`.workflow/spec.md` §4, §8.3).
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    use crate::config::{Config, Profile};
+
+    fn feed(t: &mut Term, s: &str) {
+        let mut p = vte::Parser::new();
+        p.advance(t, s.as_bytes());
+    }
+
+    #[test]
+    fn build_palette_from_uses_profile_ansi() {
+        let ansi: [u32; 16] = std::array::from_fn(|i| 0x0a0b0c + 0x010203 * i as u32);
+        let p = build_palette_from(&ansi);
+        assert_eq!(p[..16], ansi, "0..16 come from the given slice");
+        // 16..232: the 6x6x6 cube.
+        let lvl = [0u32, 95, 135, 175, 215, 255];
+        for i in 0..216 {
+            let want = lvl[i / 36] << 16 | lvl[(i / 6) % 6] << 8 | lvl[i % 6];
+            assert_eq!(p[16 + i], want, "cube entry {}", 16 + i);
+        }
+        // 232..256: 24 grays from 8 in steps of 10.
+        for i in 0..24 { let v = 8 + 10 * i as u32; assert_eq!(p[232 + i], v << 16 | v << 8 | v, "gray {}", 232 + i); }
+        // Spot checks against the xterm table.
+        assert_eq!((p[16], p[21], p[46], p[196], p[231]), (0x000000, 0x0000ff, 0x00ff00, 0xff0000, 0xffffff));
+        assert_eq!((p[232], p[255]), (0x080808, 0xeeeeee));
+        // The cube and ramp do not depend on the ANSI colors; the legacy builder agrees with them.
+        let other = build_palette_from(&[0xffffff; 16]);
+        assert_eq!(p[16..], other[16..]);
+        assert_eq!(other[..16], [0xffffff; 16]);
+        assert_eq!(p[16..], build_palette()[16..]);
+        assert_eq!(build_palette_from(&crate::config::get().ansi), build_palette(), "build_palette() is build_palette_from(config ansi)");
+        // Deterministic.
+        assert_eq!(build_palette_from(&ansi), p);
+    }
+
+    #[test]
+    fn frame_colors_respects_profile_and_default_cursor_override() {
+        let cfg = Config { cursor_color: Some(0xff8800), cursor_text: Some(0x112233), ..Config::default() };
+        let p = Profile {
+            name: "p".into(),
+            foreground: Some(0xeeeeee), background: Some(0x111111), bold_color: Some(0xffffff),
+            selection_bg: Some(0x223344), selection_fg: Some(0x556677),
+            cursor_color: Some(None), cursor_text: Some(None),
+            ansi: { let mut a = [None; 16]; a[5] = Some(0x5555aa); a },
+            ..Default::default()
+        };
+        let mut t = Term::new(20, 4, 100);
+        t.apply_theme(cfg.resolve_theme(Some(&p)));
+        let fc = FrameColors::from_term(&t);
+        assert_eq!(fc.cursor, None, "`cursor_color = default` clears the global cursor color");
+        assert_eq!(fc.cursor_text, None, "`cursor_text = default` clears the global cursor text color");
+        assert_eq!((fc.fg, fc.bg, fc.bold), (0xeeeeee, 0x111111, 0xffffff));
+        assert_eq!((fc.sel_bg, fc.sel_fg), (0x223344, 0x556677));
+        assert_eq!(fc.palette, *t.base_palette);
+        assert_eq!(fc.palette[5], 0x5555aa);
+        assert_eq!(fc.palette[1], cfg.ansi[1], "unset ansi entries come from the global config");
+        assert_eq!(fc.palette[16..], build_palette()[16..]);
+
+        // --- Program overrides are layered on top of the theme, per window.
+        feed(&mut t, "\x1b]10;#010203\x07\x1b]11;#040506\x07\x1b]12;#070809\x07\x1b]4;5;#aabbcc\x07\x1b]4;200;#0a0b0c\x07");
+        let fc = FrameColors::from_term(&t);
+        assert_eq!((fc.fg, fc.bg, fc.cursor), (0x010203, 0x040506, Some(0x070809)));
+        assert_eq!((fc.palette[5], fc.palette[200]), (0xaabbcc, 0x0a0b0c));
+        assert_eq!(fc.palette[1], cfg.ansi[1], "palette entries the program did not set follow the theme");
+        assert_eq!((fc.bold, fc.cursor_text, fc.sel_bg, fc.sel_fg), (0xffffff, None, 0x223344, 0x556677), "OSC 10/11/12 do not touch these");
+        // A new theme under the overrides: overrides stay, the rest follows.
+        let mut t2 = cfg.resolve_theme(Some(&p));
+        t2.ansi[1] = 0x123456;
+        t2.ansi[5] = 0x777777;
+        t2.foreground = 0x999999;
+        t.apply_theme(t2);
+        let fc = FrameColors::from_term(&t);
+        assert_eq!((fc.fg, fc.palette[1], fc.palette[5]), (0x010203, 0x123456, 0xaabbcc));
+
+        // --- Resets fall back to the profile, and never to the global cursor color.
+        feed(&mut t, "\x1b]110\x07\x1b]111\x07\x1b]112\x07");
+        let fc = FrameColors::from_term(&t);
+        assert_eq!((fc.fg, fc.bg, fc.cursor), (0x999999, 0x111111, None));
+        feed(&mut t, "\x1b]104\x07");
+        let fc = FrameColors::from_term(&t);
+        assert_eq!(fc.palette, *t.base_palette);
+        assert_eq!((fc.palette[1], fc.palette[5], fc.palette[200]), (0x123456, 0x777777, build_palette()[200]));
+
+        // --- A profile that says nothing about the cursor inherits the global cursor colors.
+        let q = Profile { name: "q".into(), background: Some(0x222222), ..Default::default() };
+        let mut t = Term::new(20, 4, 100);
+        t.apply_theme(cfg.resolve_theme(Some(&q)));
+        let fc = FrameColors::from_term(&t);
+        assert_eq!((fc.cursor, fc.cursor_text, fc.bg, fc.fg), (Some(0xff8800), Some(0x112233), 0x222222, cfg.foreground));
+        feed(&mut t, "\x1b]12;#010101\x07");
+        assert_eq!(FrameColors::from_term(&t).cursor, Some(0x010101), "OSC 12 beats the inherited global color");
+        feed(&mut t, "\x1b]112\x07");
+        assert_eq!(FrameColors::from_term(&t).cursor, Some(0xff8800));
+
+        // --- No profile at all: exactly the global look.
+        let mut t = Term::new(20, 4, 100);
+        t.apply_theme(cfg.resolve_theme(None));
+        let fc = FrameColors::from_term(&t);
+        assert_eq!((fc.fg, fc.bg, fc.bold, fc.sel_bg, fc.sel_fg), (cfg.foreground, cfg.background, cfg.bold_color, cfg.selection_bg, cfg.selection_fg));
+        assert_eq!((fc.cursor, fc.cursor_text), (Some(0xff8800), Some(0x112233)));
+        assert_eq!(fc.palette, build_palette_from(&cfg.ansi));
+        // Two windows with different themes give different frames (no shared mutable color state).
+        let mut a = Term::new(20, 4, 100);
+        let mut b = Term::new(20, 4, 100);
+        a.apply_theme(cfg.resolve_theme(Some(&p)));
+        b.apply_theme(cfg.resolve_theme(None));
+        feed(&mut a, "\x1b]11;#0000ff\x07");
+        assert_eq!((FrameColors::from_term(&a).bg, FrameColors::from_term(&b).bg), (0x0000ff, cfg.background));
     }
 }

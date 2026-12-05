@@ -4,6 +4,7 @@
 use std::cell::{Cell as StdCell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::path::PathBuf;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
@@ -12,9 +13,10 @@ use objc2_app_kit::*;
 use objc2_foundation::*;
 use objc2_quartz_core::CAMetalLayer;
 
-use crate::gpu::{pad_px, Gpu, Renderer, ViewParams};
+use crate::config::Profile;
+use crate::gpu::{build_palette_from, pad_px, Gpu, Renderer, ViewParams};
 use crate::pty::Pty;
-use crate::term::{Cell, Hit, MouseMode, Term, INVERSE, UNDERLINE};
+use crate::term::{Cell, Hit, MouseMode, ProgressState, Term, INVERSE, UNDERLINE};
 
 /// Minimum time between frames while output streams in (~125 fps). Input-driven redraws are never delayed.
 const READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
@@ -24,7 +26,9 @@ const OSC52_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 const BLINK_MS: i64 = 530;
 const MIN_FRAME: std::time::Duration = std::time::Duration::from_millis(8);
 /// How long a synchronized update (DECSET 2026) may hold back drawing before we show the screen anyway.
-const SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
+const SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+/// At most one desktop notification (OSC 9 / OSC 777) per this long.
+const NOTIFY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 /// Drag auto-scroll tick (only runs while the mouse is held outside the text area).
 const AUTOSCROLL_TICK_MS: i64 = 50;
 const NOT_FOUND: usize = isize::MAX as usize;
@@ -67,6 +71,14 @@ struct Win {
     offset: usize,
     /// Font size in points for this window (Cmd +/- zoom).
     font_pt: f64,
+    /// How the profile was chosen: following the directory, or pinned by the user / a program.
+    profile_source: ProfileSource,
+    /// Cmd +/- zoom relative to the profile's `font_size` (0 = follow the profile).
+    zoom_offset: f64,
+    /// Click-through container for the corner badge and the top accent strip.
+    _overlay: Retained<OverlayView>,
+    badge_label: Retained<NSTextField>,
+    accent_bar: Retained<NSView>,
     /// `scrolled_total` and `offset` as of the last frame actually drawn. Mouse positions refer to
     /// what the user saw, so they map through these, not through newer unseen output.
     drawn: (u64, usize),
@@ -76,7 +88,17 @@ struct Win {
     /// The drag in progress started with Cmd+Option: select a rectangle.
     rect_drag: bool,
     scroll_acc: f64,
+    /// Horizontal wheel remainder (points), like `scroll_acc`.
+    scroll_acc_x: f64,
     mouse_btn: Option<u8>,
+    /// Last cell reported for a drag or hover, so motion inside one cell sends nothing; and the
+    /// mouse mode it was recorded under (a mode change forgets it).
+    last_mouse_cell: Option<(usize, usize)>,
+    last_mouse_mode: MouseMode,
+    /// The Mac is being kept awake for this window (progress or Claude Code is working).
+    keeping_awake: bool,
+    /// When the last unfocused notification rang.
+    last_notify: Option<std::time::Instant>,
     last_draw: std::time::Instant,
     /// When the user last sent input to the shell. OSC 52 writes are honored only shortly after.
     last_input: Option<std::time::Instant>,
@@ -102,6 +124,35 @@ struct Win {
     frames: u64,
     /// Drawable pool currently shrunk because the window is hidden.
     shrunk: bool,
+}
+
+/// How a window's profile was chosen (`.workflow/spec.md` §5.1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ProfileSource {
+    /// Follows the working directory (initial cwd and OSC 7 updates).
+    Auto,
+    /// An explicit choice: menu, `--profile`, `OSC 1337;SetProfile`, or a tab opened from a pinned tab.
+    Pinned,
+}
+
+/// The font size in use for a profile's `base` size and the window's zoom offset. A zero offset
+/// follows the profile as written (4..=200); a zoomed window stays within the 6..=72 rails.
+fn effective_font_pt(base: f64, zoom_offset: f64) -> f64 {
+    if zoom_offset == 0.0 { base } else { (base + zoom_offset).clamp(6.0, 72.0) }
+}
+
+/// One Cmd+ / Cmd- step: `Some((new_pt, new_zoom_offset))`, or `None` when the press is blocked at a
+/// rail or would move the wrong way (Cmd+ never shrinks an 80pt profile to 72pt).
+fn zoom_next(current_pt: f64, theme_base: f64, delta: f64) -> Option<(f64, f64)> {
+    let candidate = (current_pt + delta).clamp(6.0, 72.0);
+    if (delta > 0.0 && candidate <= current_pt) || (delta < 0.0 && candidate >= current_pt) { return None; }
+    Some((candidate, candidate - theme_base))
+}
+
+/// An sRGB `#rrggbb` color, so AppKit accents match the Metal output.
+fn rgb_to_nscolor(rgb: u32, alpha: f64) -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(
+        ((rgb >> 16) & 255) as f64 / 255.0, ((rgb >> 8) & 255) as f64 / 255.0, (rgb & 255) as f64 / 255.0, alpha)
 }
 
 thread_local! {
@@ -206,11 +257,44 @@ extern "C" fn on_pty_readable(ctx: *mut c_void) {
             }
             if start.elapsed() >= READ_BUDGET { break; }
         }
+        // Snapshot scroll growth from this read before `apply_profile` can refit/reflow the grid.
+        let read_scrolled = st.term.scrolled_total.saturating_sub(before) as usize;
+        // Profile changes first (their `DECSET 2031` reply and any refit are part of this read's single
+        // flush and redraw below): an explicit `SetProfile` pins, so it also beats an OSC 7 from the same read.
+        let cfg = crate::config::get();
+        if let Some(req) = st.term.profile_request.take() {
+            use crate::term::ProfileRequest;
+            match req {
+                ProfileRequest::Auto => {
+                    let cwd = st.effective_cwd();
+                    let p = cwd.as_deref().and_then(|d| cfg.match_profile_for_cwd(d));
+                    st.apply_profile(p, ProfileSource::Auto, false);
+                }
+                ProfileRequest::Default => st.apply_profile(None, ProfileSource::Pinned, false),
+                ProfileRequest::Named(name) => {
+                    if let Some(p) = cfg.profile_by_name(&name) { st.apply_profile(Some(p), ProfileSource::Pinned, false); }
+                }
+            }
+        }
+        if std::mem::take(&mut st.term.cwd_dirty) && st.profile_source == ProfileSource::Auto {
+            if let Some(cwd) = st.term.cwd.clone() {
+                st.apply_profile(cfg.match_profile_for_cwd(&cwd), ProfileSource::Auto, false);
+            }
+        }
         if !st.term.reply.is_empty() {
             let r = std::mem::take(&mut st.term.reply);
             let _ = st.pty.write_all(&r);
         }
         if std::mem::take(&mut st.term.bell) { ring_bell(); }
+        if st.term.mouse != st.last_mouse_mode { st.last_mouse_mode = st.term.mouse; st.last_mouse_cell = None; }
+        // OSC 9 / OSC 777 notification: only when you are not looking at this window, and not more
+        // than once in a while. The bell sound and Dock bounce are the notification.
+        if st.term.notification.take().is_some() && crate::config::get().notifications
+            && st.last_notify.is_none_or(|t| t.elapsed() >= NOTIFY_INTERVAL) {
+            let away = MainThreadMarker::new().is_none_or(|mtm| !NSApplication::sharedApplication(mtm).isActive())
+                || !st.window.isKeyWindow();
+            if away { st.last_notify = Some(std::time::Instant::now()); alert_user(); }
+        }
         if let Some(text) = st.term.clipboard.take() {
             // OSC 52 write: only right after user input, so `cat file` can't clobber the clipboard.
             if st.last_input.is_some_and(|t| t.elapsed() < OSC52_WINDOW) {
@@ -221,8 +305,7 @@ extern "C" fn on_pty_readable(ctx: *mut c_void) {
         }
         if st.offset > 0 {
             // Keep the scrolled-back view anchored to the same content.
-            let delta = (st.term.scrolled_total - before) as usize;
-            st.offset = (st.offset + delta).min(st.term.scrollback.len());
+            st.offset = (st.offset + read_scrolled).min(st.term.scrollback.len());
             st.term.mark_all_dirty();
         }
         if dead { Some(st.window.clone()) } else { st.request_redraw(); None }
@@ -239,6 +322,11 @@ fn ring_bell() {
     let now = std::time::Instant::now();
     if LAST.get().is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(200)) { return; }
     LAST.set(Some(now));
+    alert_user();
+}
+
+/// The alert itself: system sound, plus a Dock bounce when the app is in the background.
+fn alert_user() {
     unsafe extern "C" { fn NSBeep(); }
     unsafe { NSBeep() };
     if let Some(mtm) = MainThreadMarker::new() {
@@ -305,7 +393,9 @@ fn special_key(c: char, app_cursor: bool, shift: bool) -> Option<&'static [u8]> 
     };
     Some(match c {
         '\u{F700}' => cur(b'A'), '\u{F701}' => cur(b'B'), '\u{F703}' => cur(b'C'), '\u{F702}' => cur(b'D'),
-        '\u{F728}' => b"\x1b[3~", '\u{F729}' => b"\x1b[H", '\u{F72B}' => b"\x1b[F",
+        '\u{F728}' => b"\x1b[3~",
+        '\u{F729}' => if app_cursor { b"\x1bOH" } else { b"\x1b[H" },
+        '\u{F72B}' => if app_cursor { b"\x1bOF" } else { b"\x1b[F" },
         '\u{F72C}' => b"\x1b[5~", '\u{F72D}' => b"\x1b[6~",
         '\u{F704}' => b"\x1bOP", '\u{F705}' => b"\x1bOQ", '\u{F706}' => b"\x1bOR", '\u{F707}' => b"\x1bOS",
         '\u{F708}' => b"\x1b[15~", '\u{F709}' => b"\x1b[17~", '\u{F70A}' => b"\x1b[18~", '\u{F70B}' => b"\x1b[19~",
@@ -367,23 +457,58 @@ impl Win {
             self.agent_unseen = true;
         }
         if state == AgentState::Working || state == AgentState::None { self.agent_unseen = false; }
-        if (self.agent == AgentState::Working) != (state == AgentState::Working) {
-            keep_awake_adjust(if state == AgentState::Working { 1 } else { -1 });
-        }
         self.agent = state;
+        self.sync_keep_awake();
         if before != (self.agent, self.agent_unseen) { self.update_agent_dot(); }
+    }
+
+    /// Is something running in this window that should keep the Mac awake? An explicit progress
+    /// report (OSC 9;4) wins over the Claude Code spinner in the title.
+    fn working(&self) -> bool {
+        match self.term.progress {
+            ProgressState::Normal(_) | ProgressState::Indeterminate => true,
+            ProgressState::Error(_) | ProgressState::Paused(_) => false,
+            ProgressState::None => self.agent == AgentState::Working,
+        }
+    }
+
+    /// Hold or release this window's single claim on "no idle sleep" when `working()` changed.
+    fn sync_keep_awake(&mut self) {
+        let want = self.working();
+        if want != self.keeping_awake {
+            keep_awake_adjust(if want { 1 } else { -1 });
+            self.keeping_awake = want;
+        }
     }
 
     /// Rebuild the tab's accessory: a small status dot (Claude Code) and the Cmd+N shortcut hint.
     fn update_agent_dot(&mut self) {
         let Some(mtm) = MainThreadMarker::new() else { return };
-        let (color, tip) = match (self.agent, self.agent_unseen) {
-            (AgentState::Working, _) => (Some(NSColor::systemOrangeColor()), "Claude: working"),
-            (_, true) => (Some(NSColor::systemGreenColor()), "Claude: finished"),
+        let (color, tip) = match (self.term.progress, self.agent, self.agent_unseen) {
+            (ProgressState::Normal(_) | ProgressState::Indeterminate, ..) => (Some(NSColor::systemOrangeColor()), "Working"),
+            (ProgressState::Error(_), ..) => (Some(NSColor::systemRedColor()), "Failed"),
+            (ProgressState::Paused(_), ..) => (Some(NSColor::systemYellowColor()), "Paused"),
+            (ProgressState::None, AgentState::Working, _) => (Some(NSColor::systemOrangeColor()), "Claude: working"),
+            (ProgressState::None, _, true) => (Some(NSColor::systemGreenColor()), "Claude: finished"),
             _ => (None, ""),
         };
         let tab = self.window.tab();
         let mut views: Vec<Retained<NSView>> = Vec::new();
+        if let Some(rgb) = self.term.theme.tab_color {
+            // The profile's accent: a thin vertical pill, so it never reads as the round status dot.
+            let pill = NSView::new(mtm);
+            pill.setWantsLayer(true);
+            if let Some(layer) = pill.layer() {
+                layer.setCornerRadius(1.5);
+                layer.setBackgroundColor(Some(&rgb_to_nscolor(rgb, 1.0).CGColor()));
+            }
+            pill.setTranslatesAutoresizingMaskIntoConstraints(false);
+            NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&[
+                pill.widthAnchor().constraintEqualToConstant(3.0),
+                pill.heightAnchor().constraintEqualToConstant(11.0),
+            ]));
+            views.push(pill);
+        }
         if let Some(c) = &color {
             // A drawn circle, not a "●" glyph: a glyph sits wherever its font's line box puts it,
             // which reads as off-center next to the title and the hint.
@@ -430,8 +555,71 @@ impl Win {
             stack.setAlignment(NSLayoutAttribute::CenterY);
             tab.setAccessoryView(Some(&stack));
         }
-        let tip = NSString::from_str(tip);
-        tab.setToolTip(if color.is_some() { Some(&tip) } else { None });
+        // The status tooltip wins while a status dot is shown; else name the profile.
+        let tip = match (&color, &self.term.theme.profile_name) {
+            (Some(_), _) => Some(NSString::from_str(tip)),
+            (None, Some(name)) => Some(NSString::from_str(&format!("Profile: {name}"))),
+            (None, None) => None,
+        };
+        tab.setToolTip(tip.as_deref());
+    }
+
+    /// The directory Auto profile matching looks at: the shell's OSC 7 report, else the OS, else `$HOME`.
+    fn effective_cwd(&self) -> Option<PathBuf> {
+        self.term.cwd.clone()
+            .or_else(|| self.pty.cwd())
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+    }
+
+    /// Show the profile's badge in the corner (hidden while the Find bar occupies the top row).
+    fn update_badge(&self) {
+        let t = &self.term.theme;
+        match (&t.badge, self.search.is_some()) {
+            (Some(text), false) => {
+                self.badge_label.setStringValue(&NSString::from_str(text));
+                self.badge_label.setTextColor(Some(&rgb_to_nscolor(t.badge_color.unwrap_or(t.foreground), 0.16)));
+                self.badge_label.setHidden(false);
+            }
+            _ => self.badge_label.setHidden(true),
+        }
+    }
+
+    /// The thin strip along the top edge in the profile's `tab_color` (needs top padding to sit in).
+    fn update_accent_bar(&self) {
+        let rgb = self.term.theme.tab_color.filter(|_| crate::config::get().padding_y > 0.0);
+        match (rgb, self.accent_bar.layer()) {
+            (Some(rgb), Some(layer)) => {
+                layer.setBackgroundColor(Some(&rgb_to_nscolor(rgb, 0.85).CGColor()));
+                self.accent_bar.setHidden(false);
+            }
+            _ => self.accent_bar.setHidden(true),
+        }
+    }
+
+    /// Switch this window's look to `profile` (None = the global one). `flush_and_redraw` is true for
+    /// user actions (menu); the PTY path leaves the flush and the single redraw to `on_pty_readable`.
+    fn apply_profile(&mut self, profile: Option<&Profile>, source: ProfileSource, flush_and_redraw: bool) {
+        self.profile_source = source;
+        let new_theme = crate::config::get().resolve_theme(profile);
+        if new_theme == self.term.theme { return; }
+        let old_pt = self.font_pt;
+        self.term.apply_theme(new_theme);
+        self.font_pt = effective_font_pt(self.term.theme.font_size, self.zoom_offset);
+        self.update_badge();
+        self.update_accent_bar();
+        self.update_agent_dot();
+        self.ensure_blink();
+        if self.font_pt != old_pt {
+            let (w, h) = (self.px.0 / self.scale, self.px.1 / self.scale);
+            if flush_and_redraw { self.resize(w, h, self.scale); } else { self.refit(w, h, self.scale); }
+        }
+        if flush_and_redraw {
+            if !self.term.reply.is_empty() {
+                let r = std::mem::take(&mut self.term.reply);
+                let _ = self.pty.write_all(&r);
+            }
+            if self.font_pt == old_pt { self.request_redraw(); }
+        }
     }
 
     fn set_tab_number(&mut self, n: Option<usize>) {
@@ -443,8 +631,7 @@ impl Win {
 
     /// Cursor shape and whether it blinks: the program's DECSCUSR request, else the config.
     fn cursor_look(&self) -> (crate::config::CursorShape, bool) {
-        let cfg = crate::config::get();
-        self.term.cursor_override.unwrap_or((cfg.cursor_style, cfg.cursor_blink))
+        self.term.cursor_override.unwrap_or((self.term.theme.cursor_style, self.term.theme.cursor_blink))
     }
 
     /// Blinking is the only thing that uses a timer: it runs only while this window is focused,
@@ -472,18 +659,37 @@ impl Win {
     fn redraw_inner(&mut self, force: bool) {
         self.last_draw = std::time::Instant::now();
         self.ensure_blink();
+        // Before `set_agent` below can release the claim: did this window count as working so far?
+        let was_awake = self.keeping_awake;
         if self.term.title_dirty {
             self.term.title_dirty = false;
-            if let Some(t) = self.term.title.clone() {
-                // Claude Code puts its state in the title as a leading glyph (a spinner while it
-                // works, a star when idle). Show that as a dot on the tab instead of letting the
-                // glyph flicker in the title text.
-                let (state, text) = split_agent_title(&t);
-                self.window.setTitle(&NSString::from_str(text));
-                // Tabs truncate from the end, so keep them short and informative.
-                self.window.tab().setTitle(Some(&NSString::from_str(&short_tab_title(text))));
-                self.set_agent(state);
+            match self.term.title.clone() {
+                Some(t) => {
+                    // Claude Code puts its state in the title as a leading glyph (a spinner while it
+                    // works, a star when idle). Show that as a dot on the tab instead of letting the
+                    // glyph flicker in the title text.
+                    let (state, text) = split_agent_title(&t);
+                    self.window.setTitle(&NSString::from_str(&text));
+                    // Tabs truncate from the end, so keep them short and informative.
+                    self.window.tab().setTitle(Some(&NSString::from_str(&short_tab_title(&text))));
+                    self.set_agent(state);
+                }
+                // The title was reset (RIS, or a restored empty title): back to the default.
+                None => {
+                    self.window.setTitle(ns_string!("mTerm"));
+                    self.window.tab().setTitle(Some(ns_string!("mTerm")));
+                    self.set_agent(AgentState::None);
+                }
             }
+        }
+        // OSC 9;4 progress changed (or was cleared by a prompt mark, RIS, leaving the alt screen).
+        if std::mem::take(&mut self.term.progress_dirty) {
+            // Work that ended while you were elsewhere leaves a green dot until you look.
+            if was_awake && !self.working() && self.term.progress == ProgressState::None && !self.window.isKeyWindow() {
+                self.agent_unseen = true;
+            }
+            self.sync_keep_awake();
+            self.update_agent_dot();
         }
         // A hidden tab or minimized window isn't drawn: nothing would show it, and the rows stay
         // dirty so the next visible frame catches up. (Output keeps being parsed.)
@@ -530,6 +736,12 @@ impl Win {
     fn sel_range(&self, s: &Selection) -> (Pos, Pos) { sel_range(&self.term, s) }
 
     fn resize(&mut self, w: f64, h: f64, scale: f64) {
+        self.refit(w, h, scale);
+        self.redraw();
+    }
+
+    /// Everything a size, scale or font change needs except drawing: cell size, grid, `TIOCSWINSZ`.
+    fn refit(&mut self, w: f64, h: f64, scale: f64) {
         if scale != self.scale { self.term.mark_all_dirty(); }
         self.scale = scale;
         self.cell = with_gpu(|g| g.cell_px(scale, self.font_pt)).unwrap_or(self.cell);
@@ -541,20 +753,35 @@ impl Win {
         let pad = self.pad;
         let cols = (((self.px.0 - 2.0 * pad.0).max(0.0) as usize) / cw).max(2);
         let rows = (((self.px.1 - 2.0 * pad.1).max(0.0) as usize) / ch).max(1);
-        if cols != self.term.cols || rows != self.term.rows {
+        let cell_changed = self.term.cell_px != self.cell;
+        self.term.cell_px = self.cell;
+        let grid_changed = cols != self.term.cols || rows != self.term.rows;
+        if grid_changed {
             self.term.resize(cols, rows);
-            self.pty.resize(cols as u16, rows as u16);
             self.sel = None;
             self.rescan(0);
         }
+        // Zoom and a move between displays change the cell size without changing the grid; the
+        // child's TIOCGWINSZ pixel size and `CSI 14 t` must follow either way.
+        if grid_changed || cell_changed {
+            let (xpx, ypx) = pixel_size(cols, rows, self.cell);
+            self.pty.resize(cols as u16, rows as u16, xpx, ypx);
+        }
         self.term.mark_all_dirty();
-        self.redraw();
     }
 
     // ---- zoom, clear, select all ----
     /// Cmd +/-/0: change this window's font size (`None` = reset) and refit the grid.
     fn zoom(&mut self, delta: Option<f64>) {
-        let pt = match delta { Some(d) => (self.font_pt + d).clamp(6.0, 72.0), None => crate::config::get().font_size };
+        let base = self.term.theme.font_size;
+        let pt = match delta {
+            Some(d) => {
+                let Some((pt, offset)) = zoom_next(self.font_pt, base, d) else { return };
+                self.zoom_offset = offset;
+                pt
+            }
+            None => { self.zoom_offset = 0.0; base }
+        };
         if pt == self.font_pt { return; }
         self.font_pt = pt;
         let (w, h) = (self.px.0 / self.scale, self.px.1 / self.scale);
@@ -602,6 +829,7 @@ impl Win {
     fn start_search(&mut self) {
         if self.search.is_none() {
             self.search = Some(Search::default());
+            self.update_badge();
             self.dirty_redraw();
         }
     }
@@ -609,6 +837,7 @@ impl Win {
     /// Close the bar and leave the current hit selected (so Cmd+C copies it).
     fn close_search(&mut self) {
         let Some(sr) = self.search.take() else { return };
+        self.update_badge();
         if let Some(&(id, c0, c1)) = sr.hits.get(sr.cur) {
             self.sel = Some(Selection { anchor: (id, c0), head: (id, c1), mode: 1 });
         }
@@ -760,6 +989,7 @@ impl Win {
             // grid rows the app keeps redrawing in place, so a click drops it.
             if self.sel.take().is_some() { self.dirty_redraw(); }
             self.mouse_btn = Some(btn);
+            self.last_mouse_cell = Some((row, col));
             self.report(btn, false, false, mods, row, col);
             return;
         }
@@ -778,7 +1008,9 @@ impl Win {
     /// `over` = how far (points) the pointer is past the text area: >0 above the top, <0 below the bottom.
     fn mouse_drag(&mut self, row: usize, col: usize, mods: NSEventModifierFlags, over: f64) {
         if let Some(btn) = self.mouse_btn {
-            if matches!(self.term.mouse, MouseMode::Drag | MouseMode::Motion) {
+            // One report per cell entered, not one per pixel of movement.
+            if matches!(self.term.mouse, MouseMode::Drag | MouseMode::Motion) && self.last_mouse_cell != Some((row, col)) {
+                self.last_mouse_cell = Some((row, col));
                 self.report(btn, false, true, mods, row, col);
             }
             return;
@@ -826,11 +1058,23 @@ impl Win {
     }
 
     fn mouse_up(&mut self, row: usize, col: usize, mods: NSEventModifierFlags) {
+        self.last_mouse_cell = None;
         if let Some(btn) = self.mouse_btn.take() {
             self.report(btn, true, false, mods, row, col);
         }
         self.anchor = None;
         self.autoscroll = 0;
+    }
+
+    /// Horizontal wheel/trackpad: buttons 66/67 for programs that asked for the mouse.
+    fn hscroll(&mut self, dx_pt: f64, row: usize, col: usize, mods: NSEventModifierFlags) {
+        self.scroll_acc_x += dx_pt;
+        let cell_pt = self.cell.0 as f64 / self.scale;
+        let n = (self.scroll_acc_x / cell_pt) as i64;
+        if n == 0 { return; }
+        self.scroll_acc_x -= n as f64 * cell_pt;
+        let Some(btn) = hwheel_button(n as f64) else { return };
+        for _ in 0..n.unsigned_abs().min(20) { self.report(btn, false, false, mods, row, col); }
     }
 
     fn scroll(&mut self, dy_pt: f64, row: usize, col: usize, mods: NSEventModifierFlags) {
@@ -841,12 +1085,12 @@ impl Win {
         self.scroll_acc -= n as f64 * line_pt;
         if self.reporting(mods) {
             for _ in 0..n.unsigned_abs().min(20) { self.report(if n > 0 { 64 } else { 65 }, false, false, mods, row, col); }
-        } else if self.term.on_alt {
-            // Alternate screen without mouse mode (less, man): wheel acts as arrow keys.
+        } else if self.term.on_alt && self.term.alt_scroll {
+            // Alternate screen without mouse mode (less, man): wheel acts as arrow keys (DECSET 1007).
             let up: &[u8] = if self.term.app_cursor { b"\x1bOA" } else { b"\x1b[A" };
             let dn: &[u8] = if self.term.app_cursor { b"\x1bOB" } else { b"\x1b[B" };
             for _ in 0..n.unsigned_abs().min(20) { let _ = self.pty.write_all(if n > 0 { up } else { dn }); }
-        } else {
+        } else if !self.term.on_alt {
             let sb = self.term.scrollback.len();
             self.offset = if n > 0 { (self.offset + n as usize).min(sb) } else { self.offset.saturating_sub((-n) as usize) };
             self.dirty_redraw();
@@ -898,7 +1142,7 @@ impl Drop for Win {
         // SIGHUP from Pty::drop and is reaped automatically (SIGCHLD is ignored process-wide).
         self.pty.release_fd();
         unsafe { dispatch_source_cancel(self.src); dispatch_release(self.src); }
-        if self.agent == AgentState::Working { keep_awake_adjust(-1); }
+        if self.keeping_awake { keep_awake_adjust(-1); }
     }
 }
 
@@ -907,7 +1151,7 @@ thread_local! {
     static KEEP_AWAKE: RefCell<(usize, Option<Retained<ProtocolObject<dyn objc2::runtime::NSObjectProtocol>>>)> = const { RefCell::new((0, None)) };
 }
 
-/// Stop the Mac from idle-sleeping while any tab's Claude Code is working, so long builds finish.
+/// Stop the Mac from idle-sleeping while any tab is working (Claude Code, or an OSC 9;4 progress), so long builds finish.
 /// The display may still sleep, and closing the lid still sleeps. No timers: it only reacts to
 /// the working/idle transitions already derived from the tab title.
 fn keep_awake_adjust(delta: isize) {
@@ -915,7 +1159,7 @@ fn keep_awake_adjust(delta: isize) {
         let mut k = k.borrow_mut();
         k.0 = k.0.saturating_add_signed(delta);
         if k.0 > 0 && k.1.is_none() {
-            let reason = NSString::from_str("Claude Code is working");
+            let reason = NSString::from_str("Terminal task is working");
             k.1 = Some(NSProcessInfo::processInfo().beginActivityWithOptions_reason(NSActivityOptions::IdleSystemSleepDisabled, &reason));
         } else if k.0 == 0 {
             if let Some(token) = k.1.take() { unsafe { NSProcessInfo::processInfo().endActivity(&token) }; }
@@ -947,6 +1191,68 @@ fn sel_range(term: &Term, s: &Selection) -> (Pos, Pos) {
 }
 
 struct ViewIvars { id: StdCell<u64> }
+
+define_class!(
+    /// Container for the corner badge and the top accent strip. It is never a hit-test target, and
+    /// AppKit only descends into subviews of a hit view, so none of its children can take a click,
+    /// drag, scroll or file drop away from the terminal underneath.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MTermOverlayView"]
+    struct OverlayView;
+
+    impl OverlayView {
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _p: NSPoint) -> *mut AnyObject { std::ptr::null_mut() }
+    }
+);
+
+/// Build the overlay once per window: the container pinned to all four edges of `view`, the
+/// corner badge and the top accent strip, all with their constraints. Later profile changes only
+/// touch text, color and visibility.
+fn make_overlay(mtm: MainThreadMarker, view: &TermView) -> (Retained<OverlayView>, Retained<NSTextField>, Retained<NSView>) {
+    let cfg = crate::config::get();
+    let overlay: Retained<OverlayView> = unsafe {
+        let this = mtm.alloc::<OverlayView>().set_ivars(());
+        msg_send![super(this), initWithFrame: NSRect::ZERO]
+    };
+    overlay.setTranslatesAutoresizingMaskIntoConstraints(false);
+    view.addSubview(&overlay);
+
+    let badge = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+    badge.setEditable(false);
+    badge.setSelectable(false);
+    badge.setBezeled(false);
+    badge.setDrawsBackground(false);
+    badge.setRefusesFirstResponder(true);
+    badge.setMaximumNumberOfLines(1);
+    badge.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    badge.setFont(Some(&NSFont::boldSystemFontOfSize(24.0)));
+    badge.setTranslatesAutoresizingMaskIntoConstraints(false);
+    badge.setHidden(true);
+    overlay.addSubview(&badge);
+
+    let bar = NSView::new(mtm);
+    bar.setWantsLayer(true);
+    bar.setTranslatesAutoresizingMaskIntoConstraints(false);
+    bar.setHidden(true);
+    overlay.addSubview(&bar);
+
+    NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&[
+        overlay.leadingAnchor().constraintEqualToAnchor(&view.leadingAnchor()),
+        overlay.trailingAnchor().constraintEqualToAnchor(&view.trailingAnchor()),
+        overlay.topAnchor().constraintEqualToAnchor(&view.topAnchor()),
+        overlay.bottomAnchor().constraintEqualToAnchor(&view.bottomAnchor()),
+        badge.trailingAnchor().constraintEqualToAnchor_constant(&overlay.trailingAnchor(), -(cfg.padding_x + 12.0)),
+        badge.topAnchor().constraintEqualToAnchor_constant(&overlay.topAnchor(), cfg.padding_y + 8.0),
+        badge.widthAnchor().constraintLessThanOrEqualToAnchor_multiplier(&overlay.widthAnchor(), 0.45),
+        bar.leadingAnchor().constraintEqualToAnchor(&overlay.leadingAnchor()),
+        bar.trailingAnchor().constraintEqualToAnchor(&overlay.trailingAnchor()),
+        bar.topAnchor().constraintEqualToAnchor(&overlay.topAnchor()),
+        bar.heightAnchor().constraintEqualToConstant(cfg.padding_y.min(2.0).max(0.0)),
+    ]));
+    (overlay, badge, bar)
+}
 
 /// Backslash-escape shell metacharacters in a path.
 fn shell_escape(p: &str) -> String {
@@ -1021,9 +1327,25 @@ define_class!(
             self.interpretKeyEvents(&events);
         }
 
+        /// Ctrl+Tab normally switches tabs (AppKit takes it before `keyDown:`). While a program has
+        /// asked for extended keys (or `ctrl_tab_to_terminal` is set) it belongs to the program.
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> objc2::runtime::Bool {
+            let mods = event.modifierFlags();
+            if event.keyCode() == 48 && mods.contains(NSEventModifierFlags::Control) && !mods.contains(NSEventModifierFlags::Command) {
+                let to_terminal = self.with(|st| st.term.modify_other_keys > 0 || (st.term.kitty_flags() & 1) != 0
+                    || crate::config::get().ctrl_tab_to_terminal).unwrap_or(false);
+                if to_terminal {
+                    let _: () = unsafe { msg_send![self, keyDown: event] };
+                    return true.into();
+                }
+            }
+            unsafe { msg_send![super(self), performKeyEquivalent: event] }
+        }
+
         /// The tab bar's "+" button and AppKit's "New Tab" route here through the responder chain.
         #[unsafe(method(newWindowForTab:))]
-        fn new_window_for_tab(&self, _sender: Option<&AnyObject>) { open_window(self.mtm(), Open::Tab); }
+        fn new_window_for_tab(&self, _sender: Option<&AnyObject>) { open_window(self.mtm(), Open::Tab, None); }
 
         #[unsafe(method(copy:))]
         fn copy(&self, _sender: Option<&AnyObject>) {
@@ -1042,6 +1364,25 @@ define_class!(
 
         #[unsafe(method(zoomReset:))]
         fn zoom_reset(&self, _sender: Option<&AnyObject>) { self.with(|st| st.zoom(None)); }
+
+        /// View > Switch Profile: tag -2 = Auto (match the directory), -1 = Default, i = profile i.
+        #[unsafe(method(switchProfile:))]
+        fn switch_profile(&self, sender: &NSMenuItem) {
+            let tag = sender.tag();
+            let cfg = crate::config::get();
+            self.with(|st| match tag {
+                -2 => {
+                    let cwd = st.effective_cwd();
+                    let p = cwd.as_deref().and_then(|d| cfg.match_profile_for_cwd(d));
+                    st.apply_profile(p, ProfileSource::Auto, true);
+                }
+                -1 => st.apply_profile(None, ProfileSource::Pinned, true),
+                i if i >= 0 && (i as usize) < cfg.profiles.len() => {
+                    st.apply_profile(Some(&cfg.profiles[i as usize]), ProfileSource::Pinned, true);
+                }
+                _ => {}
+            });
+        }
 
         #[unsafe(method(clearBuffer:))]
         fn clear_buffer(&self, _sender: Option<&AnyObject>) { self.with(|st| st.clear_buffer()); }
@@ -1121,18 +1462,67 @@ define_class!(
         #[unsafe(method(otherMouseUp:))]
         fn other_mouse_up(&self, e: &NSEvent) { self.mouse(e, 1, 2); }
 
+        /// Hover reports for programs that asked for all mouse motion (DECSET 1003).
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, e: &NSEvent) {
+            let mods = e.modifierFlags();
+            let p = self.convertPoint_fromView(e.locationInWindow(), None);
+            let h = self.bounds().size.height;
+            let (row, col) = self.cell_of(e);
+            self.with(|st| {
+                if st.term.mouse != MouseMode::Motion || st.mouse_btn.is_some() || !st.reporting(mods) { return; }
+                // Only the text area counts, not the padding around it.
+                let (x, y) = (p.x * st.scale, (h - p.y) * st.scale);
+                if x < st.pad.0 || y < st.pad.1 || x >= st.px.0 - st.pad.0 || y >= st.px.1 - st.pad.1 { return; }
+                if st.last_mouse_cell == Some((row, col)) { return; }
+                st.last_mouse_cell = Some((row, col));
+                st.report(3, false, true, mods, row, col);
+            });
+        }
+
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, e: &NSEvent) {
             let (row, col) = self.cell_of(e);
             let mods = e.modifierFlags();
             let precise = e.hasPreciseScrollingDeltas();
-            let dy = e.scrollingDeltaY();
+            let (dx, dy) = (e.scrollingDeltaX(), e.scrollingDeltaY());
             self.with(|st| {
-                let line_pt = st.cell.1 as f64 / st.scale;
+                let (line_pt, cell_pt) = (st.cell.1 as f64 / st.scale, st.cell.0 as f64 / st.scale);
                 // Wheel mice report whole "lines"; trackpads report points.
-                let pts = if precise { dy } else { dy * line_pt * 3.0 };
-                st.scroll(pts, row, col, mods);
+                if st.reporting(mods) && dx.abs() > dy.abs() {
+                    // A mostly sideways swipe is only that: leftover vertical jitter sends nothing.
+                    st.hscroll(if precise { dx } else { dx * cell_pt * 3.0 }, row, col, mods);
+                } else {
+                    st.scroll(if precise { dy } else { dy * line_pt * 3.0 }, row, col, mods);
+                }
             });
+        }
+    }
+
+    unsafe impl NSObjectProtocol for TermView {}
+
+    unsafe impl NSMenuItemValidation for TermView {
+        /// Checkmarks for View > Switch Profile (set lazily, so there is no menu delegate to keep alive);
+        /// every other action is left alone and stays enabled.
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> objc2::runtime::Bool {
+            if item.action() != Some(sel!(switchProfile:)) { return true.into(); }
+            let Some((source, name)) = self.with(|st| (st.profile_source, st.term.theme.profile_name.clone())) else { return true.into() };
+            let cfg = crate::config::get();
+            let tag = item.tag();
+            let same = |name: &Option<String>| {
+                usize::try_from(tag).ok().and_then(|i| cfg.profiles.get(i)).is_some_and(|p| name.as_deref() == Some(p.name.as_str()))
+            };
+            let state = match (source, tag) {
+                (ProfileSource::Auto, -2) => NSControlStateValueOn,
+                (ProfileSource::Pinned, -2) => NSControlStateValueOff,
+                (ProfileSource::Pinned, -1) => if name.is_none() { NSControlStateValueOn } else { NSControlStateValueOff },
+                (ProfileSource::Auto, -1) => NSControlStateValueOff,
+                (ProfileSource::Auto, _) => if same(&name) { NSControlStateValueMixed } else { NSControlStateValueOff },
+                (ProfileSource::Pinned, _) => if same(&name) { NSControlStateValueOn } else { NSControlStateValueOff },
+            };
+            item.setState(state);
+            true.into()
         }
     }
 
@@ -1243,44 +1633,28 @@ impl TermView {
     }
 
     /// Keys that bypass the IME: control chars, function/arrow keys, Ctrl and Option(Meta) combos.
+    /// Returns false when the key is text for the input method.
     fn handle_direct_key(&self, event: &NSEvent, mods: NSEventModifierFlags) -> bool {
-        let Some(chars) = event.characters() else { return false };
-        let s = chars.to_string();
-        let Some(first) = s.chars().next() else { return false };
-        let shift = mods.contains(NSEventModifierFlags::Shift);
-        let opt = mods.contains(NSEventModifierFlags::Option);
+        let text = |s: Option<Retained<NSString>>| s.map(|s| s.to_string());
+        let chars = text(event.characters()).unwrap_or_default();
+        let ign = text(event.charactersIgnoringModifiers()).unwrap_or_default();
+        // The key's own character on this layout, without Shift or Option (what Ctrl+B means).
+        let unshifted = text(event.charactersByApplyingModifiers(NSEventModifierFlags::empty())).unwrap_or_else(|| ign.clone());
+        let cfg = crate::config::get();
         self.with(|st| {
-            let app = st.term.app_cursor;
-            if opt && crate::config::get().option_as_meta && !mods.contains(NSEventModifierFlags::Control) {
-                let base = event.charactersIgnoringModifiers().map(|c| c.to_string()).unwrap_or_default();
-                let seq: Vec<u8> = match base.chars().next() {
-                    Some('\u{F702}') => b"\x1bb".to_vec(),
-                    Some('\u{F703}') => b"\x1bf".to_vec(),
-                    Some('\u{F700}') => b"\x1b[1;3A".to_vec(),
-                    Some('\u{F701}') => b"\x1b[1;3B".to_vec(),
-                    Some(c) if !('\u{F700}'..='\u{F8FF}').contains(&c) => {
-                        let mut v = vec![0x1b];
-                        v.extend_from_slice(base.as_bytes());
-                        v
-                    }
-                    _ => return false,
-                };
-                st.send_input(&seq);
-                return true;
+            let action = encode_key(&KeyInput {
+                key_code: event.keyCode(), chars: &chars, chars_ign_mods: &ign, chars_unshifted: &unshifted,
+                shift: mods.contains(NSEventModifierFlags::Shift), opt: mods.contains(NSEventModifierFlags::Option),
+                ctrl: mods.contains(NSEventModifierFlags::Control),
+                app_cursor: st.term.app_cursor, option_as_meta: cfg.option_as_meta, option_arrows: cfg.option_arrows,
+                ctrl_tab_to_terminal: cfg.ctrl_tab_to_terminal,
+                modify_other_keys: st.term.modify_other_keys, kitty_flags: st.term.kitty_flags(),
+            });
+            match action {
+                KeyAction::Send(bytes) => { st.send_input(&bytes); true }
+                KeyAction::Swallow => true,
+                KeyAction::PassToIme => false,
             }
-            // Shift/Option/Control with arrows, Home/End, Delete, Page keys and F-keys.
-            let m = modifier_param(shift, opt, mods.contains(NSEventModifierFlags::Control));
-            if m > 1 {
-                if let Some(seq) = modified_key(first, m) { st.send_input(&seq); return true; }
-            }
-            // Ctrl+Backspace is ^H (xterm), distinct from plain Backspace (^?).
-            if event.keyCode() == 51 && mods.contains(NSEventModifierFlags::Control) { st.send_input(b"\x08"); return true; }
-            // Shift+Return: ESC CR, the de-facto "insert newline" sequence (Claude Code etc.).
-            if shift && matches!(event.keyCode(), 36 | 76) { st.send_input(b"\x1b\r"); return true; }
-            if let Some(seq) = special_key(first, app, shift) { st.send_input(seq); return true; }
-            if ('\u{F700}'..='\u{F8FF}').contains(&first) { return true; } // unmapped function key: swallow
-            if is_ctl_only(&s) { st.send_input(s.as_bytes()); return true; }
-            false
         })
         .unwrap_or(false)
     }
@@ -1391,10 +1765,18 @@ define_class!(
 
     impl AppDelegate {
         #[unsafe(method(newWindow:))]
-        fn new_window(&self, _sender: Option<&AnyObject>) { open_window(self.mtm(), Open::Window); }
+        fn new_window(&self, _sender: Option<&AnyObject>) { open_window(self.mtm(), Open::Window, None); }
 
         #[unsafe(method(newTab:))]
-        fn new_tab(&self, _sender: Option<&AnyObject>) { open_window(self.mtm(), Open::Tab); }
+        fn new_tab(&self, _sender: Option<&AnyObject>) { open_window(self.mtm(), Open::Tab, None); }
+
+        /// Shell > New Window with Profile: the item's tag is -1 (Default) or the profile's index.
+        #[unsafe(method(newWindowWithProfile:))]
+        fn new_window_with_profile(&self, sender: &NSMenuItem) { open_with_profile_tag(self.mtm(), Open::Window, sender.tag()); }
+
+        /// Shell > New Tab with Profile.
+        #[unsafe(method(newTabWithProfile:))]
+        fn new_tab_with_profile(&self, sender: &NSMenuItem) { open_with_profile_tag(self.mtm(), Open::Tab, sender.tag()); }
 
         /// Create the config file from a commented template if needed and open it in a text editor.
         #[unsafe(method(openConfig:))]
@@ -1421,15 +1803,219 @@ enum AgentState { None, Idle, Working }
 
 /// Claude Code marks its state with a leading glyph in the terminal title: a star when idle and
 /// a spinner (circle quarters or braille dots) while it works. Returns the state and the title
-/// without the glyph.
-fn split_agent_title(t: &str) -> (AgentState, &str) {
+/// without the glyph. Also understands tmux's default `set-titles-string`
+/// (`#S:#I:#W - "#T" #{session_alerts}`), where the title is wrapped in the quoted part.
+fn split_agent_title(t: &str) -> (AgentState, std::borrow::Cow<'_, str>) {
+    use std::borrow::Cow;
+    fn glyph(c: char) -> Option<AgentState> {
+        match c {
+            '\u{2733}' => Some(AgentState::Idle),
+            '\u{25D0}'..='\u{25D3}' | '\u{2800}'..='\u{28FF}' => Some(AgentState::Working),
+            _ => None,
+        }
+    }
     let mut it = t.chars();
-    let state = match it.next() {
-        Some('\u{2733}') => AgentState::Idle,
-        Some('\u{25D0}'..='\u{25D3}' | '\u{2800}'..='\u{28FF}') => AgentState::Working,
-        _ => return (AgentState::None, t),
-    };
-    (state, it.as_str().trim_start())
+    if let Some(state) = it.next().and_then(glyph) {
+        return (state, Cow::Borrowed(it.as_str().trim_start()));
+    }
+    let plain = (AgentState::None, Cow::Borrowed(t));
+    // The first ` - "` starts #T (a " - " inside the title itself comes later).
+    let Some(pos) = t.find(" - \"") else { return plain };
+    let (prefix, after) = (&t[..pos + 3], &t[pos + 3..]);
+    let Some(end) = after.rfind('"').filter(|&e| e > 0) else { return plain };
+    let (inner, suffix) = (&after[1..end], &after[end + 1..]);
+    if !is_session_alerts(suffix) { return plain; }
+    let mut chars = inner.chars();
+    let Some(state) = chars.next().and_then(glyph) else { return plain };
+    let rest = chars.as_str();
+    // The glyph must stand alone (followed by a space, or nothing), like Claude Code's own title.
+    if !(rest.is_empty() || rest.starts_with(' ')) { return plain; }
+    (state, Cow::Owned(format!("{prefix}\"{}\"{suffix}", rest.trim_start_matches(' '))))
+}
+
+/// `^ *(\d+[#!~]+(,\d+[#!~]+)*)? *$`: what tmux's `#{session_alerts}` leaves after the title.
+fn is_session_alerts(s: &str) -> bool {
+    let s = s.trim_matches(' ');
+    if s.is_empty() { return true; }
+    s.split(',').all(|item| {
+        let digits = item.bytes().take_while(u8::is_ascii_digit).count();
+        let marks = &item[digits..];
+        digits > 0 && !marks.is_empty() && marks.bytes().all(|b| matches!(b, b'#' | b'!' | b'~'))
+    })
+}
+
+/// Result of encoding one key press.
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeyAction {
+    Send(Vec<u8>),  // write bytes to PTY
+    Swallow,        // handled, do not write and do not invoke IME
+    PassToIme,      // forward event to interpretKeyEvents / NSTextInputClient
+}
+
+/// Everything `encode_key` needs about one key event.
+pub struct KeyInput<'a> {
+    pub key_code: u16,              // macOS virtual keyCode
+    pub chars: &'a str,             // event.characters()
+    pub chars_ign_mods: &'a str,    // event.charactersIgnoringModifiers()
+    pub chars_unshifted: &'a str,   // event.charactersByApplyingModifiers(empty)
+    pub shift: bool,
+    pub opt: bool,
+    pub ctrl: bool,
+    pub app_cursor: bool,
+    pub option_as_meta: bool,
+    pub option_arrows: crate::config::OptionArrows,
+    pub ctrl_tab_to_terminal: bool,
+    pub modify_other_keys: u8,
+    pub kitty_flags: u8,
+}
+
+/// The character a US keyboard would give for a macOS virtual key code (letters, digits,
+/// punctuation), so shortcuts keep working on layouts that don't produce ASCII (Thai, Lao...).
+fn ascii_for_keycode(code: u16) -> Option<char> {
+    Some(match code {
+        0 => 'a', 1 => 's', 2 => 'd', 3 => 'f', 4 => 'h', 5 => 'g', 6 => 'z', 7 => 'x', 8 => 'c', 9 => 'v',
+        11 => 'b', 12 => 'q', 13 => 'w', 14 => 'e', 15 => 'r', 16 => 'y', 17 => 't',
+        18 => '1', 19 => '2', 20 => '3', 21 => '4', 22 => '6', 23 => '5', 24 => '=', 25 => '9', 26 => '7',
+        27 => '-', 28 => '8', 29 => '0', 30 => ']', 31 => 'o', 32 => 'u', 33 => '[', 34 => 'i', 35 => 'p',
+        37 => 'l', 38 => 'j', 39 => '\'', 40 => 'k', 41 => ';', 42 => '\\', 43 => ',', 44 => '/', 45 => 'n',
+        46 => 'm', 47 => '.', 50 => '`',
+        _ => return None,
+    })
+}
+
+/// The unshifted ASCII character of a key: from the layout when it is ASCII, else from the US
+/// key code.
+fn base_ascii(k: &KeyInput) -> Option<char> {
+    match k.chars_unshifted.chars().next() {
+        Some(c) if c.is_ascii() && !c.is_ascii_control() => Some(c.to_ascii_lowercase()),
+        _ => ascii_for_keycode(k.key_code),
+    }
+}
+
+/// The C0 control a Ctrl+<char> chord produces, if it has one.
+fn c0_for(c: char) -> Option<u8> {
+    Some(match c {
+        '@' | '2' | ' ' => 0,
+        'a'..='z' | 'A'..='Z' => c.to_ascii_lowercase() as u8 - b'a' + 1,
+        '[' => 0x1b, '\\' => 0x1c, ']' => 0x1d, '^' | '6' => 0x1e, '_' | '-' | '/' => 0x1f,
+        _ => return None,
+    })
+}
+
+/// Encode one key press for the PTY. Pure: no state, no AppKit. Menu shortcuts, the search bar
+/// and an active IME composition are handled before this is called.
+pub fn encode_key(k: &KeyInput) -> KeyAction {
+    use crate::config::OptionArrows;
+    use KeyAction::{PassToIme, Send, Swallow};
+    let is_func = |c: &char| ('\u{F700}'..='\u{F8FF}').contains(c);
+    // AppKit's private-use character for arrows, Home, F-keys...; with Option held `characters`
+    // may be composed text, so look at the unmodified one first.
+    let func = k.chars_ign_mods.chars().next().filter(is_func).or_else(|| k.chars.chars().next().filter(is_func));
+    let meta = k.opt && k.option_as_meta;
+    let m = 1 + k.shift as u8 + 2 * meta as u8 + 4 * k.ctrl as u8;
+    let m_func = modifier_param(k.shift, k.opt, k.ctrl);
+    let send = |s: String| Send(s.into_bytes());
+
+    // Rule 0: a bare Option+Left/Right is a word jump (or the xterm form) in every mode.
+    if meta && !k.ctrl && !k.shift {
+        let xterm = k.option_arrows == OptionArrows::Xterm;
+        match func {
+            Some('\u{F702}') => return Send(if xterm { b"\x1b[1;3D".to_vec() } else { b"\x1bb".to_vec() }),
+            Some('\u{F703}') => return Send(if xterm { b"\x1b[1;3C".to_vec() } else { b"\x1bf".to_vec() }),
+            _ => {}
+        }
+    }
+    let ign_first = k.chars_ign_mods.chars().next();
+    let is_return = matches!(k.key_code, 36 | 76);
+    let printable_cp = || base_ascii(k).or_else(|| k.chars_unshifted.chars().next());
+
+    if k.kitty_flags & 1 != 0 {
+        // Kitty "disambiguate escape codes".
+        if let Some(c) = func {
+            let seq = if m_func > 1 { modified_key(c, m_func) } else { special_key(c, k.app_cursor, false).map(<[u8]>::to_vec) };
+            return seq.map_or(Swallow, Send);
+        }
+        match k.key_code {
+            53 => return send(format!("\x1b[27;{m}u")),
+            36 | 76 => return if m > 1 { send(format!("\x1b[13;{m}u")) } else { Send(b"\r".to_vec()) },
+            48 => return if m > 1 { send(format!("\x1b[9;{m}u")) } else { Send(b"\t".to_vec()) },
+            51 => return if m > 1 { send(format!("\x1b[127;{m}u")) } else { Send(b"\x7f".to_vec()) },
+            49 => return if k.ctrl || meta { send(format!("\x1b[32;{m}u")) } else { PassToIme },
+            _ => {}
+        }
+        if k.ctrl || meta {
+            if let Some(cp) = printable_cp() { return send(format!("\x1b[{};{m}u", cp as u32)); }
+        }
+        return if is_ctl_only(k.chars) { Send(k.chars.as_bytes().to_vec()) } else { PassToIme };
+    }
+
+    if k.modify_other_keys >= 1 {
+        // xterm modifyOtherKeys.
+        if let Some(c) = func {
+            let seq = if m_func > 1 { modified_key(c, m_func) } else { special_key(c, k.app_cursor, false).map(<[u8]>::to_vec) };
+            return seq.map_or(Swallow, Send);
+        }
+        if k.key_code == 48 && k.shift && !k.ctrl && !k.opt { return Send(b"\x1b[Z".to_vec()); }
+        let code = match k.key_code { 48 => Some(9), 36 | 76 => Some(13), 53 => Some(27), 51 => Some(127), _ => None };
+        if let (Some(code), true) = (code, m > 1) { return send(format!("\x1b[27;{m};{code}~")); }
+        if k.key_code == 49 {
+            return if k.ctrl || meta || (k.shift && k.modify_other_keys == 2) { send(format!("\x1b[27;{m};32~")) } else { PassToIme };
+        }
+        if k.ctrl || meta {
+            // The character the chord names: the shifted one with Shift held (Ctrl+Shift+A is 'A').
+            let shifted = || ign_first.filter(|c| c.is_ascii_graphic()).or_else(|| base_ascii(k).map(|c| c.to_ascii_uppercase()));
+            let ch = if k.shift { shifted() } else { base_ascii(k) };
+            if let Some(ch) = ch {
+                if k.modify_other_keys == 2 { return send(format!("\x1b[27;{m};{}~", ch as u32)); }
+                // Level 1: only chords a plain terminal cannot express get the long form.
+                if k.ctrl && !meta {
+                    if ch.is_ascii_alphabetic() && k.shift { return send(format!("\x1b[27;{m};{}~", ch.to_ascii_uppercase() as u32)); }
+                    if c0_for(ch).is_none() { return send(format!("\x1b[27;{m};{}~", ch as u32)); }
+                } else if k.ctrl {
+                    return send(format!("\x1b[27;{m};{}~", ch as u32));
+                }
+            }
+        }
+    }
+
+    // Legacy encoding (also what modifyOtherKeys level 1 falls back to).
+    if meta && !k.ctrl && func.is_none() && !k.chars_ign_mods.is_empty() {
+        let mut v = vec![0x1b];
+        v.extend_from_slice(k.chars_ign_mods.as_bytes());
+        return Send(v);
+    }
+    if let Some(c) = func {
+        if m_func > 1 { return modified_key(c, m_func).map_or(Swallow, Send); }
+    }
+    if k.key_code == 48 && k.ctrl && !k.opt {
+        return if k.ctrl_tab_to_terminal { send(format!("\x1b[27;{m};9~")) }
+        else if k.shift { Send(b"\x1b[Z".to_vec()) } else { Send(b"\t".to_vec()) };
+    }
+    if k.key_code == 51 && k.ctrl { return Send(b"\x08".to_vec()); }
+    // Shift+Return: ESC CR, the de-facto "insert newline" sequence (Claude Code etc.).
+    if k.shift && !k.ctrl && !k.opt && is_return { return Send(b"\x1b\r".to_vec()); }
+    if k.ctrl && !k.opt {
+        if k.key_code == 49 { return Send(vec![0]); }
+        let shifted = ign_first.filter(|_| k.shift).and_then(c0_for);
+        if let Some(b) = shifted.or_else(|| base_ascii(k).and_then(c0_for)) { return Send(vec![b]); }
+    }
+    let first = func.or_else(|| k.chars.chars().next());
+    if let Some(seq) = first.and_then(|c| special_key(c, k.app_cursor, k.shift)) { return Send(seq.to_vec()); }
+    if func.is_some() { return Swallow; } // unmapped function key
+    if is_ctl_only(k.chars) { return Send(k.chars.as_bytes().to_vec()); }
+    PassToIme
+}
+
+/// Horizontal wheel to mouse button: AppKit's positive delta scrolls toward the start, like `dy > 0`
+/// is up (64): `dx > 0` -> 66 (left), `dx < 0` -> 67 (right).
+pub fn hwheel_button(dx: f64) -> Option<u8> {
+    if dx > 0.0 { Some(66) } else if dx < 0.0 { Some(67) } else { None }
+}
+
+/// Text-area size in physical pixels for TIOCSWINSZ, saturating at what the field can hold.
+fn pixel_size(cols: usize, rows: usize, cell: (usize, usize)) -> (u16, u16) {
+    let sat = |v: usize| v.min(u16::MAX as usize) as u16;
+    (sat(cols * cell.0), sat(rows * cell.1))
 }
 
 /// "user@host:~/a/b/c" -> "…/b/c": drop the user@host prefix and keep the last two path parts.
@@ -1454,6 +2040,16 @@ fn menu_item(mtm: MainThreadMarker, title: &str, action: Sel, key: &str) -> Reta
     }
 }
 
+/// A menu item that opens a submenu of `items`.
+fn submenu_item(mtm: MainThreadMarker, title: &str, items: &[Retained<NSMenuItem>]) -> Retained<NSMenuItem> {
+    let top = NSMenuItem::new(mtm);
+    top.setTitle(&NSString::from_str(title));
+    let m = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(title));
+    for i in items { m.addItem(i); }
+    top.setSubmenu(Some(&m));
+    top
+}
+
 fn build_menu(mtm: MainThreadMarker, app: &NSApplication, delegate: &AppDelegate) {
     let menubar = NSMenu::new(mtm);
     let add = |title: &str, items: &[Retained<NSMenuItem>]| -> Retained<NSMenu> {
@@ -1476,22 +2072,53 @@ fn build_menu(mtm: MainThreadMarker, app: &NSApplication, delegate: &AppDelegate
         targeted("Open Config File\u{2026}", sel!(openConfig:), ","),
         menu_item(mtm, "Quit mTerm", sel!(terminate:), "q"),
     ]);
-    add("Shell", &[
+    let cfg = crate::config::get();
+    let mut shell = vec![
         targeted("New Window", sel!(newWindow:), "n"),
         targeted("New Tab", sel!(newTab:), "t"),
-        menu_item(mtm, "Close", sel!(performClose:), "w"),
-    ]);
+    ];
+    if !cfg.profiles.is_empty() {
+        for (title, action) in [("New Window with Profile", sel!(newWindowWithProfile:)), ("New Tab with Profile", sel!(newTabWithProfile:))] {
+            let mut items = vec![targeted("Default", action, "")];
+            items[0].setTag(-1);
+            items.push(NSMenuItem::separatorItem(mtm));
+            for (i, p) in cfg.profiles.iter().enumerate() {
+                let item = targeted(&p.name, action, "");
+                item.setTag(i as isize);
+                items.push(item);
+            }
+            shell.push(submenu_item(mtm, title, &items));
+        }
+    }
+    shell.push(menu_item(mtm, "Close", sel!(performClose:), "w"));
+    add("Shell", &shell);
     add("Edit", &[
         menu_item(mtm, "Copy", sel!(copy:), "c"),
         menu_item(mtm, "Paste", sel!(paste:), "v"),
         menu_item(mtm, "Select All", sel!(selectAll:), "a"),
         menu_item(mtm, "Clear Buffer", sel!(clearBuffer:), "k"),
     ]);
-    add("View", &[
+    let mut view_items = vec![
         menu_item(mtm, "Bigger", sel!(zoomIn:), "+"),
         menu_item(mtm, "Smaller", sel!(zoomOut:), "-"),
         menu_item(mtm, "Actual Size", sel!(zoomReset:), "0"),
-    ]);
+    ];
+    if !cfg.profiles.is_empty() {
+        // Untargeted: goes through the responder chain to the key terminal, which also checkmarks it.
+        let auto = menu_item(mtm, "Auto (Match Directory)", sel!(switchProfile:), "");
+        auto.setTag(-2);
+        let default = menu_item(mtm, "Default", sel!(switchProfile:), "");
+        default.setTag(-1);
+        let mut items = vec![auto, default, NSMenuItem::separatorItem(mtm)];
+        for (i, p) in cfg.profiles.iter().enumerate() {
+            let item = menu_item(mtm, &p.name, sel!(switchProfile:), "");
+            item.setTag(i as isize);
+            items.push(item);
+        }
+        view_items.push(NSMenuItem::separatorItem(mtm));
+        view_items.push(submenu_item(mtm, "Switch Profile", &items));
+    }
+    add("View", &view_items);
     add("Find", &[
         menu_item(mtm, "Find…", sel!(startSearch:), "f"),
         menu_item(mtm, "Find Next", sel!(findNext:), "g"),
@@ -1519,24 +2146,53 @@ fn build_menu(mtm: MainThreadMarker, app: &NSApplication, delegate: &AppDelegate
 #[derive(Clone, Copy, PartialEq)]
 enum Open { Window, Tab }
 
+/// Shell > New Window / Tab with Profile: tag -1 is Default, 0..N a profile; anything else is ignored.
+fn open_with_profile_tag(mtm: MainThreadMarker, mode: Open, tag: isize) {
+    let cfg = crate::config::get();
+    if tag == -1 {
+        open_window(mtm, mode, Some(None));
+    } else if let Some(p) = usize::try_from(tag).ok().and_then(|i| cfg.profiles.get(i)) {
+        open_window(mtm, mode, Some(Some(p)));
+    }
+}
+
 /// Create a terminal window (or a tab in the key window) with its own shell. Every window,
-/// including the first, goes through here.
-fn open_window(mtm: MainThreadMarker, mode: Open) {
+/// including the first, goes through here. `explicit_profile`: `None` = no explicit choice (Auto,
+/// or a tab inherits a pinned profile), `Some(None)` = Default, `Some(Some(p))` = profile `p`.
+fn open_window(mtm: MainThreadMarker, mode: Open, explicit_profile: Option<Option<&Profile>>) {
     let app = NSApplication::sharedApplication(mtm);
+    let cfg = crate::config::get();
     // The window to inherit size/cwd from and to attach a tab to: the key window, else the main
     // window, else any terminal window (e.g. New Tab from the Dock while another app is frontmost).
     let key = reference_window(&app);
-    // A new shell starts where the current one is.
-    let cwd = key.as_ref().and_then(|w| win_id_of(w)).and_then(|id| with_win(id, |w| {
+    // A new shell starts where the current one is, and a new tab keeps a pinned profile.
+    let reference = key.as_ref().and_then(|w| win_id_of(w)).and_then(|id| with_win(id, |w| {
         // The shell's own OSC 7 report wins (it follows `cd` inside subshells too); else ask the OS.
-        w.term.cwd.clone().filter(|p| p.is_dir()).or_else(|| w.pty.cwd())
-    }).flatten());
+        let dir = w.term.cwd.clone().filter(|p| p.is_dir()).or_else(|| w.pty.cwd()).filter(|p| p.is_dir());
+        (dir, w.profile_source, w.term.theme.profile_name.clone())
+    }));
+    let inherited = reference.as_ref().and_then(|r| r.0.clone());
+    let (cwd, profile, source): (Option<PathBuf>, Option<&Profile>, ProfileSource) = match explicit_profile {
+        // A profile whose `cwd` is missing still pins; the shell just starts where it would have.
+        Some(Some(p)) => (p.cwd.clone().filter(|d| d.is_dir()).or(inherited), Some(p), ProfileSource::Pinned),
+        Some(None) => (inherited, None, ProfileSource::Pinned),
+        None => match (mode, &reference) {
+            (Open::Tab, Some((_, ProfileSource::Pinned, name))) => {
+                (inherited, name.as_deref().and_then(|n| cfg.profile_by_name(n)), ProfileSource::Pinned)
+            }
+            _ => {
+                let match_dir = inherited.clone().or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+                (inherited, match_dir.as_deref().and_then(|d| cfg.match_profile_for_cwd(d)), ProfileSource::Auto)
+            }
+        },
+    };
+    let theme = cfg.resolve_theme(profile);
 
     let id = NEXT_ID.with(|n| { let v = n.get(); n.set(v + 1); v });
     let scale = key.as_ref().map(|w| w.backingScaleFactor())
         .or_else(|| NSScreen::mainScreen(mtm).map(|s| s.backingScaleFactor()))
         .unwrap_or(2.0);
-    let Some((cw, ch)) = with_gpu(|g| g.cell_px(scale, crate::config::get().font_size)) else { return };
+    let Some((cw, ch)) = with_gpu(|g| g.cell_px(scale, theme.font_size)) else { return };
     let pad = pad_px(scale);
     // Same size as the current window; otherwise an 80x24 grid using the real font metrics.
     let (w, h) = match key.as_ref().and_then(|k| k.contentView()) {
@@ -1563,6 +2219,15 @@ fn open_window(mtm: MainThreadMarker, mode: Open) {
     view.setWantsLayer(true);
     view.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }, unsafe { NSPasteboardTypeString }]));
     window.setContentView(Some(&view));
+    let (overlay, badge_label, accent_bar) = make_overlay(mtm, &view);
+    // Mouse-moved events for DECSET 1003, only while this window is key and only over the view.
+    unsafe {
+        let area = NSTrackingArea::initWithRect_options_owner_userInfo(
+            mtm.alloc(), NSRect::ZERO,
+            NSTrackingAreaOptions::MouseMoved | NSTrackingAreaOptions::ActiveInKeyWindow | NSTrackingAreaOptions::InVisibleRect,
+            Some(&view), None);
+        view.addTrackingArea(&area);
+    }
     let layer: Retained<CAMetalLayer> = unsafe {
         let l: Retained<AnyObject> = msg_send![&*view, layer];
         Retained::cast_unchecked(l)
@@ -1570,7 +2235,8 @@ fn open_window(mtm: MainThreadMarker, mode: Open) {
     let Some(rend) = with_gpu(|g| Renderer::new(layer, g)) else { return };
 
     let (cols, rows) = ((((w * scale - 2.0 * pad.0) as usize) / cw).max(2), (((h * scale - 2.0 * pad.1) as usize) / ch).max(1));
-    let Ok(pty) = Pty::spawn(cols as u16, rows as u16, cwd.as_deref()) else { return };
+    let (xpx, ypx) = pixel_size(cols, rows, (cw, ch));
+    let Ok(pty) = Pty::spawn(cols as u16, rows as u16, xpx, ypx, cwd.as_deref()) else { return };
     let fd = pty.fd;
 
     let delegate: Retained<WinDelegate> = unsafe {
@@ -1589,10 +2255,18 @@ fn open_window(mtm: MainThreadMarker, mode: Open) {
     };
 
     WINS.with(|m| m.borrow_mut().insert(id, Win {
-        id, term: Term::new(cols, rows, crate::config::get().scrollback), parser: vte::Parser::new(), pty, rend,
+        id, term: {
+            let mut t = Term::new(cols, rows, cfg.scrollback);
+            t.base_palette = Box::new(build_palette_from(&theme.ansi));
+            t.theme = theme.clone();
+            t.cell_px = (cw, ch);
+            t
+        }, parser: vte::Parser::new(), pty, rend,
         window: window.clone(), _delegate: delegate, src,
         px: (w * scale, h * scale), scale, cell: (cw, ch), pad,
-        offset: 0, font_pt: crate::config::get().font_size, drawn: (0, 0), search: None, sel: None, anchor: None, rect_drag: false, scroll_acc: 0.0, mouse_btn: None,
+        offset: 0, font_pt: theme.font_size, profile_source: source, zoom_offset: 0.0,
+        _overlay: overlay, badge_label, accent_bar, drawn: (0, 0), search: None, sel: None, anchor: None, rect_drag: false, scroll_acc: 0.0, scroll_acc_x: 0.0, mouse_btn: None,
+        last_mouse_cell: None, last_mouse_mode: MouseMode::Off, keeping_awake: false, last_notify: None,
         last_draw: std::time::Instant::now(), last_input: None, draw_pending: false, sync_wait: false, blink_on: true, blink_pending: false, agent: AgentState::None, agent_unseen: false, tab_number: None,
         autoscroll: 0, autoscroll_pending: false, drag_col: 0,
         marked: String::new(), preedit: Vec::new(), frames: 0, shrunk: false,
@@ -1612,7 +2286,13 @@ fn open_window(mtm: MainThreadMarker, mode: Open) {
     }
     window.makeKeyAndOrderFront(None);
     window.makeFirstResponder(Some(&view));
-    with_win(id, |st| { st.resize(w, h, scale); st.redraw_inner(true); });
+    with_win(id, |st| {
+        st.update_badge();
+        st.update_accent_bar();
+        st.update_agent_dot();
+        st.resize(w, h, scale);
+        st.redraw_inner(true);
+    });
     refresh_tab_numbers(mtm);
 }
 
@@ -1625,8 +2305,8 @@ extern "C" fn run_script_step(_: *mut c_void) {
     let Some(action) = SCRIPT.with(|s| { let mut s = s.borrow_mut(); if s.is_empty() { None } else { Some(s.remove(0)) } }) else { return };
     let app = NSApplication::sharedApplication(mtm);
     match action {
-        'w' => open_window(mtm, Open::Window),
-        't' => open_window(mtm, Open::Tab),
+        'w' => open_window(mtm, Open::Window, None),
+        't' => open_window(mtm, Open::Tab, None),
         'c' => if let Some(w) = app.keyWindow() { w.close(); },
         'p' => {
             let (n, frames): (usize, Vec<(u64, u64)>) = WINS.with(|m| {
@@ -1708,7 +2388,7 @@ extern "C" fn run_script_step(_: *mut c_void) {
     }
 }
 
-pub fn run() {
+pub fn run(initial_profile: Option<String>) {
     let mtm = MainThreadMarker::new().expect("main thread");
     // Children are never waited on individually; let the kernel reap them. (Pty::spawn resets
     // this to the default in the child so shells and their jobs behave normally.)
@@ -1720,7 +2400,12 @@ pub fn run() {
     build_menu(mtm, &app, &delegate);
 
     GPU.with(|g| *g.borrow_mut() = Some(Gpu::new().expect("no Metal device")));
-    open_window(mtm, Open::Window);
+    let cfg = crate::config::get();
+    let explicit = initial_profile.as_deref().and_then(|name| match cfg.profile_by_name(name) {
+        Some(p) => Some(Some(p)),
+        None => { eprintln!("mterm: unknown profile '{name}'"); None }
+    });
+    open_window(mtm, Open::Window, explicit);
     if let Ok(script) = std::env::var("MTERM_TEST_SCRIPT") {
         SCRIPT.with(|s| *s.borrow_mut() = script.split(',').filter_map(|x| x.trim().chars().next()).collect());
         unsafe { dispatch_after_f(dispatch_time(0, 1_500_000_000), &_dispatch_main_q, std::ptr::null_mut(), run_script_step); }
@@ -1765,11 +2450,537 @@ mod title_tests {
     #[test]
     fn splits_claude_state_from_title() {
         use super::{split_agent_title, AgentState::*};
-        assert_eq!(split_agent_title("\u{2733} Claude Code"), (Idle, "Claude Code"));
-        assert_eq!(split_agent_title("\u{25D0} Claude Code"), (Working, "Claude Code"));
-        assert_eq!(split_agent_title("\u{25D1} Ok"), (Working, "Ok"));
-        assert_eq!(split_agent_title("\u{2802} Fix bug"), (Working, "Fix bug"));
-        assert_eq!(split_agent_title("~/src"), (None, "~/src"));
-        assert_eq!(split_agent_title(""), (None, ""));
+        use std::borrow::Cow;
+        assert_eq!(split_agent_title("\u{2733} Claude Code"), (Idle, Cow::Borrowed("Claude Code")));
+        assert_eq!(split_agent_title("\u{25D0} Claude Code"), (Working, Cow::Borrowed("Claude Code")));
+        assert_eq!(split_agent_title("\u{25D1} Ok"), (Working, Cow::Borrowed("Ok")));
+        assert_eq!(split_agent_title("\u{2802} Fix bug"), (Working, Cow::Borrowed("Fix bug")));
+        assert_eq!(split_agent_title("~/src"), (None, Cow::Borrowed("~/src")));
+        assert_eq!(split_agent_title(""), (None, Cow::Borrowed("")));
+    }
+}
+
+/// Phase 2 (RED) tests for the pure key encoder and the tmux-aware title splitter
+/// (`.workflow/spec.md` §3.3.2, §3.4.4, §3.6.2, §6.2). `encode_key` and `hwheel_button` are stubs.
+#[cfg(test)]
+mod tmux_tests {
+    use super::*;
+    use crate::config::OptionArrows;
+    use std::borrow::Cow;
+    use KeyAction::{PassToIme, Send, Swallow};
+
+    // macOS ANSI virtual key codes.
+    const K_A: u16 = 0; const K_B: u16 = 11; const K_RETURN: u16 = 36; const K_TAB: u16 = 48;
+    const K_SPACE: u16 = 49; const K_BACKSPACE: u16 = 51; const K_ESC: u16 = 53; const K_KP_ENTER: u16 = 76;
+    const K_6: u16 = 22; const K_RBRACKET: u16 = 30; const K_SLASH: u16 = 44; const K_PERIOD: u16 = 47;
+    const K_1: u16 = 18; const K_0: u16 = 29; const K_LBRACKET: u16 = 33; const K_BACKSLASH: u16 = 42;
+    const K_2: u16 = 19; const K_MINUS: u16 = 27; const K_COMMA: u16 = 43; const K_SEMI: u16 = 41; const K_W: u16 = 13;
+    const K_LEFT: u16 = 123; const K_RIGHT: u16 = 124; const K_DOWN: u16 = 125; const K_UP: u16 = 126;
+    const K_F1: u16 = 122; const K_F3: u16 = 99; const K_F5: u16 = 96; const K_HOME: u16 = 115; const K_END: u16 = 119;
+    const K_PGUP: u16 = 116; const K_DEL: u16 = 117;
+
+    // AppKit private-use function-key characters.
+    const UP: &str = "\u{F700}"; const DOWN: &str = "\u{F701}"; const LEFT: &str = "\u{F702}"; const RIGHT: &str = "\u{F703}";
+    const F1: &str = "\u{F704}"; const F3: &str = "\u{F706}"; const F5: &str = "\u{F708}"; const DELETE: &str = "\u{F728}";
+    const HOME: &str = "\u{F729}"; const END: &str = "\u{F72B}"; const PGUP: &str = "\u{F72C}";
+    const UNMAPPED: &str = "\u{F746}";
+
+    /// The modes and settings under test.
+    #[derive(Clone, Copy)]
+    struct Mode { kitty: u8, mok: u8, arrows: OptionArrows, meta: bool, ctt: bool, app: bool }
+    const LEGACY: Mode = Mode { kitty: 0, mok: 0, arrows: OptionArrows::Word, meta: true, ctt: false, app: false };
+    const KITTY: Mode = Mode { kitty: 1, ..LEGACY };
+    const MOK2: Mode = Mode { mok: 2, ..LEGACY };
+    const MOK1: Mode = Mode { mok: 1, ..LEGACY };
+    const XTERM: OptionArrows = OptionArrows::Xterm;
+
+    /// One key event. `chars` / `ign` / `unshifted` are what AppKit would report.
+    #[derive(Clone, Copy)]
+    struct Ev { code: u16, chars: &'static str, ign: &'static str, unshifted: &'static str, shift: bool, opt: bool, ctrl: bool }
+    const fn ev(code: u16, chars: &'static str, ign: &'static str, unshifted: &'static str) -> Ev {
+        Ev { code, chars, ign, unshifted, shift: false, opt: false, ctrl: false }
+    }
+    impl Ev {
+        const fn shift(self) -> Ev { Ev { shift: true, ..self } }
+        const fn opt(self) -> Ev { Ev { opt: true, ..self } }
+        const fn ctrl(self) -> Ev { Ev { ctrl: true, ..self } }
+    }
+    fn enc(e: Ev, m: Mode) -> KeyAction {
+        encode_key(&KeyInput {
+            key_code: e.code, chars: e.chars, chars_ign_mods: e.ign, chars_unshifted: e.unshifted,
+            shift: e.shift, opt: e.opt, ctrl: e.ctrl, app_cursor: m.app, option_as_meta: m.meta,
+            option_arrows: m.arrows, ctrl_tab_to_terminal: m.ctt, modify_other_keys: m.mok, kitty_flags: m.kitty,
+        })
+    }
+    fn s(b: &str) -> KeyAction { Send(b.as_bytes().to_vec()) }
+    /// Like `enc` for a plain key on the A keycode, with runtime strings (nothing leaked).
+    fn enc_owned(chars: &str, ign: &str, unshifted: &str, shift: bool, m: Mode) -> KeyAction {
+        encode_key(&KeyInput {
+            key_code: K_A, chars, chars_ign_mods: ign, chars_unshifted: unshifted, shift, opt: false, ctrl: false,
+            app_cursor: m.app, option_as_meta: m.meta, option_arrows: m.arrows, ctrl_tab_to_terminal: m.ctt,
+            modify_other_keys: m.mok, kitty_flags: m.kitty,
+        })
+    }
+
+    /// Spec §3.6.4: a dropped `2026l` may freeze a pane for at most 250 ms.
+    #[test]
+    fn sync_timeout_is_250ms() {
+        assert_eq!(SYNC_TIMEOUT, std::time::Duration::from_millis(250));
+    }
+
+    // Keys.
+    const A: Ev = ev(K_A, "a", "a", "a");
+    const SHIFT_A: Ev = Ev { code: K_A, chars: "A", ign: "A", unshifted: "a", shift: true, opt: false, ctrl: false };
+    const B_CTRL: Ev = Ev { code: K_B, chars: "\u{2}", ign: "b", unshifted: "b", shift: false, opt: false, ctrl: true };
+    const B_CTRL_THAI: Ev = Ev { code: K_B, chars: "\u{2}", ign: "ิ", unshifted: "ิ", shift: false, opt: false, ctrl: true };
+    const CTRL_SHIFT_A: Ev = Ev { code: K_A, chars: "\u{1}", ign: "A", unshifted: "a", shift: true, opt: false, ctrl: true };
+    const ESC: Ev = ev(K_ESC, "\u{1b}", "\u{1b}", "\u{1b}");
+    const RETURN: Ev = ev(K_RETURN, "\r", "\r", "\r");
+    const TAB: Ev = ev(K_TAB, "\t", "\t", "\t");
+    const SHIFT_TAB: Ev = Ev { code: K_TAB, chars: "\u{19}", ign: "\u{19}", unshifted: "\t", shift: true, opt: false, ctrl: false };
+    const BACKSPACE: Ev = ev(K_BACKSPACE, "\u{7f}", "\u{7f}", "\u{7f}");
+    const SPACE: Ev = ev(K_SPACE, " ", " ", " ");
+    const LEFT_K: Ev = ev(K_LEFT, LEFT, LEFT, LEFT);
+    const RIGHT_K: Ev = ev(K_RIGHT, RIGHT, RIGHT, RIGHT);
+    const UP_K: Ev = ev(K_UP, UP, UP, UP);
+    const DOWN_K: Ev = ev(K_DOWN, DOWN, DOWN, DOWN);
+    const HOME_K: Ev = ev(K_HOME, HOME, HOME, HOME);
+    const END_K: Ev = ev(K_END, END, END, END);
+    const F1_KEY: Ev = ev(K_F1, F1, F1, F1);
+
+    #[test]
+    fn encode_key_matrix_kitty_disambiguate() {
+        let m = KITTY;
+        assert_eq!(enc(ESC, m), s("\x1b[27;1u"));
+        assert_eq!(enc(RETURN.shift(), m), s("\x1b[13;2u"));
+        assert_eq!(enc(RETURN.ctrl(), m), s("\x1b[13;5u"));
+        assert_eq!(enc(ev(K_KP_ENTER, "\u{3}", "\u{3}", "\u{3}").shift(), m), s("\x1b[13;2u"), "keypad Enter too");
+        assert_eq!(enc(RETURN, m), s("\r"));
+        assert_eq!(enc(TAB.ctrl(), m), s("\x1b[9;5u"));
+        assert_eq!(enc(SHIFT_TAB.ctrl(), m), s("\x1b[9;6u"));
+        assert_eq!(enc(SHIFT_TAB, m), s("\x1b[9;2u"));
+        assert_eq!(enc(TAB, m), s("\t"));
+        assert_eq!(enc(BACKSPACE, m), s("\x7f"));
+        assert_eq!(enc(BACKSPACE.ctrl(), m), s("\x1b[127;5u"));
+        assert_eq!(enc(B_CTRL, m), s("\x1b[98;5u"));
+        assert_eq!(enc(B_CTRL_THAI, m), s("\x1b[98;5u"), "Thai layout: the US keycode supplies the base char");
+        assert_eq!(enc(CTRL_SHIFT_A, m), s("\x1b[97;6u"));
+        assert_eq!(enc(B_CTRL.opt(), m), s("\x1b[98;7u"), "Ctrl+Opt+B");
+        assert_eq!(enc(A.opt(), m), s("\x1b[97;3u"));
+        assert_eq!(enc(A.opt(), Mode { meta: false, ..m }), PassToIme, "Option composes text when it is not Meta");
+        assert_eq!(enc(SPACE.ctrl(), m), s("\x1b[32;5u"));
+        assert_eq!(enc(SPACE.opt(), m), s("\x1b[32;3u"));
+        assert_eq!(enc(SPACE, m), PassToIme);
+        assert_eq!(enc(SPACE.shift(), m), PassToIme);
+        assert_eq!(enc(ev(K_F3, F3, F3, F3).shift(), m), s("\x1b[1;2R"), "F3 uses the xterm 1;m R form everywhere");
+        assert_eq!(enc(ev(K_F3, F3, F3, F3), m), s("\x1bOR"));
+        assert_eq!(enc(ev(K_F1, F1, F1, F1).ctrl(), m), s("\x1b[1;5P"));
+        assert_eq!(enc(ev(K_F5, F5, F5, F5).shift(), m), s("\x1b[15;2~"));
+        assert_eq!(enc(ev(K_DEL, DELETE, DELETE, DELETE), m), s("\x1b[3~"));
+        assert_eq!(enc(UP_K, m), s("\x1b[A"));
+        assert_eq!(enc(UP_K, Mode { app: true, ..m }), s("\x1bOA"));
+        assert_eq!(enc(HOME_K, Mode { app: true, ..m }), s("\x1bOH"));
+        assert_eq!(enc(END_K, Mode { app: true, ..m }), s("\x1bOF"));
+        assert_eq!(enc(UP_K.ctrl(), m), s("\x1b[1;5A"));
+        assert_eq!(enc(UP_K.opt(), m), s("\x1b[1;3A"));
+        assert_eq!(enc(UP_K.opt(), Mode { meta: false, ..m }), s("\x1b[1;3A"), "function keys count Option as Alt regardless");
+        // Option+Left/Right: rule 0 beats Kitty encoding.
+        assert_eq!(enc(LEFT_K.opt(), m), s("\x1bb"));
+        assert_eq!(enc(RIGHT_K.opt(), m), s("\x1bf"));
+        assert_eq!(enc(LEFT_K.opt(), Mode { arrows: XTERM, ..m }), s("\x1b[1;3D"));
+        assert_eq!(enc(RIGHT_K.opt(), Mode { arrows: XTERM, ..m }), s("\x1b[1;3C"));
+        assert_eq!(enc(LEFT_K.opt().shift(), m), s("\x1b[1;4D"));
+        assert_eq!(enc(RIGHT_K.opt().shift(), m), s("\x1b[1;4C"));
+        assert_eq!(enc(LEFT_K.opt().ctrl(), m), s("\x1b[1;7D"), "rule 0 needs a bare Option");
+        assert_eq!(enc(A, m), PassToIme);
+        assert_eq!(enc(SHIFT_A, m), PassToIme);
+        assert_eq!(enc(ev(K_A, UNMAPPED, UNMAPPED, UNMAPPED), m), Swallow, "unmapped function key");
+    }
+
+    #[test]
+    fn encode_key_matrix_modify_other_keys_2() {
+        let m = MOK2;
+        assert_eq!(enc(RETURN.shift(), m), s("\x1b[27;2;13~"));
+        assert_eq!(enc(RETURN.ctrl(), m), s("\x1b[27;5;13~"));
+        assert_eq!(enc(SHIFT_TAB, m), s("\x1b[Z"));
+        assert_eq!(enc(TAB.ctrl(), m), s("\x1b[27;5;9~"));
+        assert_eq!(enc(SHIFT_TAB.ctrl(), m), s("\x1b[27;6;9~"));
+        assert_eq!(enc(ESC.ctrl(), m), s("\x1b[27;5;27~"));
+        assert_eq!(enc(BACKSPACE.shift(), m), s("\x1b[27;2;127~"));
+        assert_eq!(enc(B_CTRL, m), s("\x1b[27;5;98~"));
+        assert_eq!(enc(B_CTRL_THAI, m), s("\x1b[27;5;98~"), "Thai layout");
+        assert_eq!(enc(SPACE.ctrl(), m), s("\x1b[27;5;32~"));
+        assert_eq!(enc(SPACE.shift(), m), s("\x1b[27;2;32~"));
+        assert_eq!(enc(SPACE, m), PassToIme);
+        assert_eq!(enc(CTRL_SHIFT_A, m), s("\x1b[27;6;65~"));
+        assert_eq!(enc(A.opt(), m), s("\x1b[27;3;97~"));
+        assert_eq!(enc(A.opt(), Mode { meta: false, ..m }), PassToIme);
+        assert_eq!(enc(LEFT_K.opt(), m), s("\x1bb"));
+        assert_eq!(enc(RIGHT_K.opt(), m), s("\x1bf"));
+        assert_eq!(enc(LEFT_K.opt(), Mode { arrows: XTERM, ..m }), s("\x1b[1;3D"));
+        assert_eq!(enc(LEFT_K.opt().shift(), m), s("\x1b[1;4D"));
+        assert_eq!(enc(UP_K, m), s("\x1b[A"));
+        assert_eq!(enc(UP_K.shift(), m), s("\x1b[1;2A"));
+        assert_eq!(enc(HOME_K, Mode { app: true, ..m }), s("\x1bOH"));
+        assert_eq!(enc(A, m), PassToIme);
+        assert_eq!(enc(SHIFT_A, m), PassToIme);
+        assert_eq!(enc(ev(K_A, UNMAPPED, UNMAPPED, UNMAPPED), m), Swallow);
+    }
+
+    #[test]
+    fn encode_key_matrix_modify_other_keys_1() {
+        let m = MOK1;
+        assert_eq!(enc(B_CTRL, m), s("\x02"), "level 1 keeps plain Ctrl+letter as C0");
+        assert_eq!(enc(B_CTRL_THAI, m), s("\x02"));
+        assert_eq!(enc(RETURN.shift(), m), s("\x1b[27;2;13~"));
+        assert_eq!(enc(CTRL_SHIFT_A, m), s("\x1b[27;6;65~"));
+        assert_eq!(enc(TAB.ctrl(), m), s("\x1b[27;5;9~"));
+        assert_eq!(enc(SHIFT_TAB, m), s("\x1b[Z"));
+        assert_eq!(enc(ev(K_PERIOD, ".", ".", ".").ctrl(), m), s("\x1b[27;5;46~"), "Ctrl+. has no C0 code");
+        assert_eq!(enc(ev(K_COMMA, ",", ",", ",").ctrl(), m), s("\x1b[27;5;44~"));
+        assert_eq!(enc(ev(K_SEMI, ";", ";", ";").ctrl(), m), s("\x1b[27;5;59~"));
+        assert_eq!(enc(ev(K_1, "1", "1", "1").ctrl(), m), s("\x1b[27;5;49~"));
+        assert_eq!(enc(ev(K_0, "0", "0", "0").ctrl(), m), s("\x1b[27;5;48~"));
+        assert_eq!(enc(ev(K_RBRACKET, "\u{1d}", "]", "]").ctrl(), m), s("\x1d"), "Ctrl+] has a C0 code");
+        assert_eq!(enc(A.opt(), m), s("\x1ba"), "level 1: Option+key is ESC-prefixed");
+        assert_eq!(enc(A.opt(), Mode { meta: false, ..m }), PassToIme);
+        assert_eq!(enc(LEFT_K.opt(), m), s("\x1bb"));
+        assert_eq!(enc(LEFT_K.opt().shift(), m), s("\x1b[1;4D"));
+        assert_eq!(enc(A, m), PassToIme);
+        assert_eq!(enc(SHIFT_A, m), PassToIme);
+    }
+
+    #[test]
+    fn encode_key_matrix_legacy() {
+        let m = LEGACY;
+        assert_eq!(enc(RETURN.shift(), m), s("\x1b\r"), "Shift+Return keeps the Claude Code newline");
+        assert_eq!(enc(ev(K_KP_ENTER, "\u{3}", "\u{3}", "\u{3}").shift(), m), s("\x1b\r"));
+        assert_eq!(enc(RETURN, m), s("\r"));
+        assert_eq!(enc(TAB, m), s("\t"));
+        assert_eq!(enc(SHIFT_TAB, m), s("\x1b[Z"));
+        assert_eq!(enc(ESC, m), s("\x1b"));
+        assert_eq!(enc(BACKSPACE, m), s("\x7f"));
+        assert_eq!(enc(BACKSPACE.ctrl(), m), s("\x08"));
+        // Ctrl -> C0.
+        assert_eq!(enc(SPACE.ctrl(), m), s("\x00"));
+        assert_eq!(enc(B_CTRL, m), s("\x02"));
+        assert_eq!(enc(B_CTRL_THAI, m), s("\x02"), "Ctrl+B tmux prefix works on the Thai layout");
+        assert_eq!(enc(CTRL_SHIFT_A, m), s("\x01"));
+        assert_eq!(enc(ev(K_A, "\u{1}", "a", "a").ctrl(), m), s("\x01"));
+        assert_eq!(enc(ev(K_RBRACKET, "\u{1d}", "]", "]").ctrl(), m), s("\x1d"));
+        assert_eq!(enc(ev(K_LBRACKET, "\u{1b}", "[", "[").ctrl(), m), s("\x1b"));
+        assert_eq!(enc(ev(K_BACKSLASH, "\u{1c}", "\\", "\\").ctrl(), m), s("\x1c"));
+        assert_eq!(enc(ev(K_6, "6", "6", "6").ctrl(), m), s("\x1e"));
+        assert_eq!(enc(ev(K_6, "\u{1e}", "^", "6").ctrl().shift(), m), s("\x1e"), "Ctrl+^");
+        assert_eq!(enc(ev(K_SLASH, "/", "/", "/").ctrl(), m), s("\x1f"));
+        assert_eq!(enc(ev(K_MINUS, "-", "-", "-").ctrl(), m), s("\x1f"));
+        assert_eq!(enc(ev(K_MINUS, "_", "_", "-").ctrl().shift(), m), s("\x1f"), "Ctrl+_");
+        assert_eq!(enc(ev(K_2, "2", "2", "2").ctrl(), m), s("\x00"));
+        // Option.
+        assert_eq!(enc(LEFT_K.opt(), m), s("\x1bb"));
+        assert_eq!(enc(RIGHT_K.opt(), m), s("\x1bf"));
+        assert_eq!(enc(LEFT_K.opt(), Mode { arrows: XTERM, ..m }), s("\x1b[1;3D"));
+        assert_eq!(enc(RIGHT_K.opt(), Mode { arrows: XTERM, ..m }), s("\x1b[1;3C"));
+        assert_eq!(enc(LEFT_K.opt().shift(), m), s("\x1b[1;4D"));
+        assert_eq!(enc(RIGHT_K.opt().shift(), m), s("\x1b[1;4C"));
+        assert_eq!(enc(LEFT_K.opt(), Mode { meta: false, ..m }), s("\x1b[1;3D"), "function keys count Option as Alt regardless");
+        assert_eq!(enc(ev(K_PGUP, PGUP, PGUP, PGUP).opt(), m), s("\x1b[5;3~"), "Option+PageUp used to be swallowed");
+        assert_eq!(enc(ev(K_F1, F1, F1, F1).opt(), m), s("\x1b[1;3P"));
+        assert_eq!(enc(ev(K_F5, F5, F5, F5).opt(), m), s("\x1b[15;3~"));
+        assert_eq!(enc(ev(K_DEL, DELETE, DELETE, DELETE).opt(), m), s("\x1b[3;3~"));
+        assert_eq!(enc(HOME_K.opt(), m), s("\x1b[1;3H"));
+        assert_eq!(enc(END_K.opt().shift(), m), s("\x1b[1;4F"));
+        assert_eq!(enc(UP_K.opt(), m), s("\x1b[1;3A"));
+        assert_eq!(enc(DOWN_K.opt().shift(), m), s("\x1b[1;4B"));
+        assert_eq!(enc(ev(K_1, "¡", "1", "1").opt(), m), s("\x1b1"));
+        assert_eq!(enc(ev(K_W, "∑", "w", "w").opt(), m), s("\x1bw"));
+        assert_eq!(enc(ev(K_COMMA, "≤", "<", ",").opt().shift(), m), s("\x1b<"));
+        assert_eq!(enc(BACKSPACE.opt(), m), s("\x1b\x7f"));
+        assert_eq!(enc(A.opt(), Mode { meta: false, ..m }), PassToIme);
+        // Home / End honor application cursor mode.
+        assert_eq!(enc(HOME_K, m), s("\x1b[H"));
+        assert_eq!(enc(END_K, m), s("\x1b[F"));
+        assert_eq!(enc(HOME_K, Mode { app: true, ..m }), s("\x1bOH"));
+        assert_eq!(enc(END_K, Mode { app: true, ..m }), s("\x1bOF"));
+        assert_eq!(enc(UP_K, m), s("\x1b[A"));
+        assert_eq!(enc(UP_K, Mode { app: true, ..m }), s("\x1bOA"));
+        assert_eq!(enc(F1_KEY, m), s("\x1bOP"));
+        assert_eq!(enc(ev(K_DEL, DELETE, DELETE, DELETE), m), s("\x1b[3~"));
+        assert_eq!(enc(UP_K.ctrl(), m), s("\x1b[1;5A"));
+        assert_eq!(enc(UP_K.shift(), m), s("\x1b[1;2A"));
+        // Ctrl+Tab: without extended keys it is only delivered here when AppKit let it through.
+        assert_eq!(enc(TAB.ctrl(), m), s("\t"));
+        assert_eq!(enc(SHIFT_TAB.ctrl(), m), s("\x1b[Z"));
+        assert_eq!(enc(TAB.ctrl(), Mode { ctt: true, ..m }), s("\x1b[27;5;9~"));
+        assert_eq!(enc(SHIFT_TAB.ctrl(), Mode { ctt: true, ..m }), s("\x1b[27;6;9~"));
+        // Text and unknown keys.
+        assert_eq!(enc(A, m), PassToIme);
+        assert_eq!(enc(SHIFT_A, m), PassToIme);
+        assert_eq!(enc(SPACE, m), PassToIme);
+        assert_eq!(enc(ev(K_A, UNMAPPED, UNMAPPED, UNMAPPED), m), Swallow);
+        assert_eq!(enc(ev(K_A, UNMAPPED, UNMAPPED, UNMAPPED).opt(), m), Swallow, "an unknown function key stays swallowed with Option");
+    }
+
+    /// Every mode combination the encoder can be in.
+    fn all_modes() -> Vec<Mode> {
+        let mut v = Vec::new();
+        for kitty in [0u8, 1] {
+            for mok in [0u8, 1, 2] {
+                for arrows in [OptionArrows::Word, OptionArrows::Xterm] {
+                    for meta in [false, true] {
+                        for ctt in [false, true] {
+                            for app in [false, true] { v.push(Mode { kitty, mok, arrows, meta, ctt, app }); }
+                        }
+                    }
+                }
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn encode_key_property_invariants() {
+        let modes = all_modes();
+        assert_eq!(modes.len(), 2 * 3 * 2 * 2 * 2 * 2);
+        for m in &modes {
+            let ctx = format!("kitty {} mok {} arrows {:?} meta {} ctt {} app {}", m.kitty, m.mok, m.arrows, m.meta, m.ctt, m.app);
+            // Plain text always goes to the IME.
+            for c in (0x21u8..=0x7e).map(|b| b as char) {
+                let st = c.to_string();
+                assert_eq!(enc_owned(&st, &st, &st, false, *m), PassToIme, "{c:?}: {ctx}");
+                if c.is_ascii_alphabetic() {
+                    let upper = c.to_ascii_uppercase().to_string();
+                    assert_eq!(enc_owned(&upper, &upper, &st, true, *m), PassToIme, "Shift+{c:?}: {ctx}");
+                }
+            }
+            assert_eq!(enc(A, *m), PassToIme, "{ctx}");
+            assert_eq!(enc(SHIFT_A, *m), PassToIme, "{ctx}");
+            assert_eq!(enc(SPACE, *m), PassToIme, "{ctx}");
+            assert_eq!(enc(ev(K_A, "ก", "ก", "ก"), *m), PassToIme, "Thai text: {ctx}");
+            assert_eq!(enc(ev(K_A, "日", "日", "日"), *m), PassToIme, "CJK text: {ctx}");
+            // Rule 0 needs option_as_meta: without it Option counts as Alt on function keys, in every mode.
+            if !m.meta {
+                assert_eq!(enc(LEFT_K.opt(), *m), s("\x1b[1;3D"), "Opt+Left without Meta: {ctx}");
+                assert_eq!(enc(RIGHT_K.opt(), *m), s("\x1b[1;3C"), "Opt+Right without Meta: {ctx}");
+            }
+            // Option+Left/Right (rule 0) is identical in every mode.
+            if m.meta {
+                let (l, r) = if m.arrows == OptionArrows::Word { ("\x1bb", "\x1bf") } else { ("\x1b[1;3D", "\x1b[1;3C") };
+                assert_eq!(enc(LEFT_K.opt(), *m), s(l), "Opt+Left: {ctx}");
+                assert_eq!(enc(RIGHT_K.opt(), *m), s(r), "Opt+Right: {ctx}");
+                assert_eq!(enc(LEFT_K.opt().shift(), *m), s("\x1b[1;4D"), "Opt+Shift+Left: {ctx}");
+                assert_eq!(enc(RIGHT_K.opt().shift(), *m), s("\x1b[1;4C"), "Opt+Shift+Right: {ctx}");
+            }
+            // Ctrl+B (tmux prefix) on both layouts.
+            let want_ctrl_b = if m.kitty & 1 != 0 { "\x1b[98;5u" } else if m.mok == 2 { "\x1b[27;5;98~" } else { "\x02" };
+            assert_eq!(enc(B_CTRL, *m), s(want_ctrl_b), "Ctrl+B: {ctx}");
+            assert_eq!(enc(B_CTRL_THAI, *m), s(want_ctrl_b), "Ctrl+B (Thai): {ctx}");
+            // Ctrl+Tab.
+            let want_ctrl_tab = if m.kitty & 1 != 0 { "\x1b[9;5u" } else if m.mok > 0 || m.ctt { "\x1b[27;5;9~" } else { "\t" };
+            assert_eq!(enc(TAB.ctrl(), *m), s(want_ctrl_tab), "Ctrl+Tab: {ctx}");
+            // Home/End honor application cursor everywhere (unmodified).
+            let (h, e) = if m.app { ("\x1bOH", "\x1bOF") } else { ("\x1b[H", "\x1b[F") };
+            assert_eq!(enc(HOME_K, *m), s(h), "Home: {ctx}");
+            assert_eq!(enc(END_K, *m), s(e), "End: {ctx}");
+            // Unmapped function-key characters never leak.
+            assert_eq!(enc(ev(K_A, UNMAPPED, UNMAPPED, UNMAPPED), *m), Swallow, "{ctx}");
+        }
+        // `option_arrows` and `ctrl_tab_to_terminal` only change what they are named for.
+        for m in &modes {
+            let other = Mode { arrows: if m.arrows == OptionArrows::Word { OptionArrows::Xterm } else { OptionArrows::Word }, ..*m };
+            for e in [A, SHIFT_A, B_CTRL, HOME_K, UP_K.opt(), LEFT_K.opt().shift(), RETURN.shift(), CTRL_SHIFT_A, F1_KEY.ctrl(), SPACE.ctrl()] {
+                assert_eq!(enc(e, *m), enc(e, other), "option_arrows must only affect Option+Left/Right");
+            }
+            let other = Mode { ctt: !m.ctt, ..*m };
+            for e in [A, B_CTRL, LEFT_K.opt(), RETURN.shift(), HOME_K, SHIFT_TAB] {
+                assert_eq!(enc(e, *m), enc(e, other), "ctrl_tab_to_terminal must only affect Ctrl+Tab");
+            }
+        }
+        // Random events: never panic, never send nothing, and the encoder is a pure function.
+        let strs: [&'static str; 12] = ["", "a", "A", "\u{1}", "\u{1b}", "\r", "\t", "\u{7f}", "ก", "\u{F700}", "\u{F746}", "日本"];
+        let mut seed = 0xBADC0FFEE0DDF00Du64;
+        let mut rnd = |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n as u64) as usize };
+        for _ in 0..20_000 {
+            let e = Ev { code: rnd(130) as u16, chars: strs[rnd(strs.len())], ign: strs[rnd(strs.len())], unshifted: strs[rnd(strs.len())],
+                         shift: rnd(2) == 1, opt: rnd(2) == 1, ctrl: rnd(2) == 1 };
+            let m = modes[rnd(modes.len())];
+            let a = enc(e, m);
+            assert_eq!(a, enc(e, m), "encode_key must be pure");
+            if let Send(v) = &a { assert!(!v.is_empty(), "Send(empty) for {:?} {:?}", e.code, e.chars); }
+        }
+    }
+
+    #[test]
+    fn hwheel_button_direction() {
+        assert_eq!(hwheel_button(1.0), Some(66));
+        assert_eq!(hwheel_button(-1.0), Some(67));
+        assert_eq!(hwheel_button(0.0), None);
+        assert_eq!(hwheel_button(-0.0), None);
+        assert_eq!(hwheel_button(0.001), Some(66));
+        assert_eq!(hwheel_button(-250.0), Some(67));
+        assert_eq!(hwheel_button(f64::NAN), None);
+    }
+
+    #[test]
+    fn split_agent_title_tmux_formats() {
+        use AgentState::{Idle, None as NoAgent, Working};
+        let borrowed = |(state, t): (AgentState, Cow<str>), want_state: AgentState, want: &str| {
+            assert_eq!((state, &*t), (want_state, want));
+            assert!(matches!(t, Cow::Borrowed(_)), "{want:?} should not allocate");
+        };
+        let owned = |(state, t): (AgentState, Cow<str>), want_state: AgentState, want: &str| {
+            assert_eq!((state, &*t), (want_state, want));
+        };
+        // Direct titles (Claude Code in a plain terminal).
+        borrowed(split_agent_title("\u{2810} Claude Code"), Working, "Claude Code");
+        borrowed(split_agent_title("\u{2733} Claude Code"), Idle, "Claude Code");
+        borrowed(split_agent_title("\u{25D1} Claude Code"), Working, "Claude Code");
+        // tmux's default set-titles-string: #S:#I:#W - "#T" #{session_alerts}
+        owned(split_agent_title("sess:0:bash - \"\u{2810} Claude Code\" "), Working, "sess:0:bash - \"Claude Code\" ");
+        owned(split_agent_title("sess:0:bash - \"\u{2810} Claude Code\" 1!"), Working, "sess:0:bash - \"Claude Code\" 1!");
+        owned(split_agent_title("sess:0:bash - \"\u{2810} Claude Code\" 1!,3#"), Working, "sess:0:bash - \"Claude Code\" 1!,3#");
+        owned(split_agent_title("sess:0:bash - \"\u{2810} Fix login - add tests\" "), Working, "sess:0:bash - \"Fix login - add tests\" ");
+        owned(split_agent_title("sess:1:zsh - \"\u{2733} Claude Code\" "), Idle, "sess:1:zsh - \"Claude Code\" ");
+        owned(split_agent_title("sess:0:bash - \"\u{2810} Claude Code\""), Working, "sess:0:bash - \"Claude Code\"");
+        owned(split_agent_title("sess:0:bash - \"\u{2810} x\"   12#~,4!  "), Working, "sess:0:bash - \"x\"   12#~,4!  ");
+        owned(split_agent_title("s:0:b - \"\u{2810} say \"hi\" now\" "), Working, "s:0:b - \"say \"hi\" now\" ");
+        owned(split_agent_title("s:0:x - \"\u{2810}\" "), Working, "s:0:x - \"\" ");
+        owned(split_agent_title("a - b:0:c - \"\u{25D2}   Spaced\" 2~"), Working, "a - b:0:c - \"Spaced\" 2~");
+        // Not an agent: untouched, and borrowed.
+        borrowed(split_agent_title("sess:0:bash - \"vim file.rs\" "), NoAgent, "sess:0:bash - \"vim file.rs\" ");
+        borrowed(split_agent_title("~/src"), NoAgent, "~/src");
+        borrowed(split_agent_title(""), NoAgent, "");
+        borrowed(split_agent_title("a - b"), NoAgent, "a - b");
+        // Close, but not the tmux format: leave alone.
+        borrowed(split_agent_title("sess:0:bash - \"\u{2810}Claude\" "), NoAgent, "sess:0:bash - \"\u{2810}Claude\" ");
+        borrowed(split_agent_title("sess:0:bash - \"\u{2810} Claude Code\" garbage"), NoAgent, "sess:0:bash - \"\u{2810} Claude Code\" garbage");
+        borrowed(split_agent_title("sess:0:bash - \"\u{2810} Claude Code\" 1"), NoAgent, "sess:0:bash - \"\u{2810} Claude Code\" 1");
+        borrowed(split_agent_title("sess:0:bash - \"\u{2810} Claude Code\" 1!x"), NoAgent, "sess:0:bash - \"\u{2810} Claude Code\" 1!x");
+        borrowed(split_agent_title("sess:0:bash - \"\u{2810} Claude Code\" !"), NoAgent, "sess:0:bash - \"\u{2810} Claude Code\" !");
+        borrowed(split_agent_title("sess:0:bash - \"\u{2810} Claude Code"), NoAgent, "sess:0:bash - \"\u{2810} Claude Code");
+        borrowed(split_agent_title("sess:0:bash - \u{2810} Claude Code"), NoAgent, "sess:0:bash - \u{2810} Claude Code");
+        borrowed(split_agent_title("sess:0:bash - \"Claude Code\" "), NoAgent, "sess:0:bash - \"Claude Code\" ");
+    }
+}
+
+/// Phase 2 (RED) tests for the pure zoom helpers behind per-profile `font_size`
+/// (`.workflow/spec.md` §5.1, §6.9, §8).
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn effective_font_pt_is_unclamped_until_zoomed() {
+        // Offset 0: the profile's font_size as written (4..=200), never clamped to the zoom rails.
+        for base in [4.0, 6.0, 12.0, 13.5, 72.0, 80.0, 200.0] {
+            assert_eq!(effective_font_pt(base, 0.0), base, "base {base}");
+        }
+        assert_eq!(effective_font_pt(80.0, 0.0), 80.0, "font_size = 80 opens at 80pt, as today");
+        assert_eq!(effective_font_pt(4.0, 0.0), 4.0);
+        // Offset != 0: base + offset, clamped to 6..=72.
+        assert_eq!(effective_font_pt(12.0, 2.0), 14.0);
+        assert_eq!(effective_font_pt(12.0, -3.0), 9.0);
+        assert_eq!(effective_font_pt(70.0, 5.0), 72.0);
+        assert_eq!(effective_font_pt(10.0, -8.0), 6.0);
+        assert_eq!(effective_font_pt(80.0, -8.0), 72.0, "a big-font profile zoomed out lands on the rail");
+        assert_eq!(effective_font_pt(4.0, 1.0), 6.0, "a tiny-font profile zoomed in lands on the rail");
+        assert_eq!(effective_font_pt(200.0, 1.0), 72.0);
+        // Profile switch keeps the offset: 12pt zoomed +2 -> a 16pt profile shows 18pt.
+        assert_eq!(effective_font_pt(16.0, 2.0), 18.0);
+        assert_eq!(effective_font_pt(12.0, 2.0), 14.0);
+        assert_eq!(effective_font_pt(16.0, 0.0), 16.0, "Cmd+0 (offset 0) shows the new profile's size");
+    }
+
+    #[test]
+    fn zoom_next_rails_directions_and_offsets() {
+        // --- font_size = 80 is above the rail: Cmd+ must not shrink it to 72, Cmd- steps down to 72.
+        assert_eq!(zoom_next(80.0, 80.0, 1.0), None, "Cmd+ at 80pt does nothing");
+        assert_eq!(zoom_next(80.0, 80.0, -1.0), Some((72.0, -8.0)), "Cmd- at 80pt moves to 72pt (offset -8)");
+        assert_eq!(zoom_next(200.0, 200.0, 1.0), None);
+        assert_eq!(zoom_next(200.0, 200.0, -1.0), Some((72.0, -128.0)));
+        assert_eq!(zoom_next(80.0, 80.0, 5.0), None);
+
+        // --- font_size = 4 is below the rail: Cmd- must not grow it to 6, Cmd+ steps up to 6.
+        assert_eq!(zoom_next(4.0, 4.0, -1.0), None, "Cmd- at 4pt does nothing");
+        assert_eq!(zoom_next(4.0, 4.0, 1.0), Some((6.0, 2.0)), "Cmd+ at 4pt moves to 6pt (offset +2)");
+        assert_eq!(zoom_next(5.0, 5.0, -1.0), None);
+        assert_eq!(zoom_next(5.5, 5.5, 1.0), Some((6.5, 1.0)), "inside the rails again: a normal step");
+
+        // --- Ordinary steps.
+        assert_eq!(zoom_next(12.0, 12.0, 1.0), Some((13.0, 1.0)));
+        assert_eq!(zoom_next(12.0, 12.0, -1.0), Some((11.0, -1.0)));
+        assert_eq!(zoom_next(13.0, 12.0, 1.0), Some((14.0, 2.0)));
+        assert_eq!(zoom_next(14.0, 12.0, -1.0), Some((13.0, 1.0)));
+        assert_eq!(zoom_next(13.0, 12.0, -1.0), Some((12.0, 0.0)), "stepping back to the base returns to offset 0");
+        assert_eq!(zoom_next(12.0, 12.0, 2.5), Some((14.5, 2.5)), "any delta size works");
+
+        // --- Rails: holding Cmd+ at 72 and Cmd- at 6 never builds a phantom offset.
+        for base in [12.0, 16.0] {
+            assert_eq!(zoom_next(72.0, base, 1.0), None, "Cmd+ at 72pt");
+            assert_eq!(zoom_next(6.0, base, -1.0), None, "Cmd- at 6pt");
+            assert_eq!(zoom_next(71.5, base, 1.0), Some((72.0, 72.0 - base)), "the last step lands exactly on the rail");
+            assert_eq!(zoom_next(6.5, base, -1.0), Some((6.0, 6.0 - base)));
+            assert_eq!(zoom_next(72.0, base, -1.0), Some((71.0, 71.0 - base)), "and the other direction still works");
+            assert_eq!(zoom_next(6.0, base, 1.0), Some((7.0, 7.0 - base)));
+        }
+        // Repeated presses: the first walks to the rail, every later one is a no-op.
+        let (mut pt, base, mut off) = (60.0, 12.0, 48.0);
+        let mut moves = 0;
+        for _ in 0..40 {
+            match zoom_next(pt, base, 1.0) { Some((p, o)) => { pt = p; off = o; moves += 1; } None => {} }
+        }
+        assert_eq!((pt, off, moves), (72.0, 60.0, 12), "12 steps from 60 to 72, then nothing");
+        let (mut pt, mut off, mut moves) = (9.0, -3.0, 0);
+        for _ in 0..40 {
+            match zoom_next(pt, 12.0, -1.0) { Some((p, o)) => { pt = p; off = o; moves += 1; } None => {} }
+        }
+        assert_eq!((pt, off, moves), (6.0, -6.0, 3));
+    }
+
+    #[test]
+    fn zoom_offset_survives_profile_switches_and_round_trips() {
+        // 12pt profile, zoomed in twice: offset +2.
+        let (mut pt, mut off) = (12.0, 0.0);
+        for _ in 0..2 { let (p, o) = zoom_next(pt, 12.0, 1.0).unwrap(); pt = p; off = o; }
+        assert_eq!((pt, off), (14.0, 2.0));
+        // Switch to a 16pt profile: the offset is kept, so 18pt.
+        pt = effective_font_pt(16.0, off);
+        assert_eq!(pt, 18.0);
+        // Zooming continues from there, relative to the NEW base.
+        assert_eq!(zoom_next(pt, 16.0, 1.0), Some((19.0, 3.0)));
+        // Switch to a profile whose size would leave the rails: clamp.
+        assert_eq!(effective_font_pt(72.0, off), 72.0);
+        assert_eq!(effective_font_pt(4.0, -5.0), 6.0);
+        // Zoomed out and back in to exactly the base: offset 0 means "follow the profile unclamped".
+        let (p, o) = zoom_next(13.0, 12.0, -1.0).unwrap();
+        assert_eq!((p, o), (12.0, 0.0));
+        assert_eq!(effective_font_pt(80.0, o), 80.0, "offset 0 on a big-font profile is unclamped again");
+
+        // Property: for any base, zoom start and sequence of steps, `effective_font_pt(base, offset)` is the pt we are at,
+        // pt stays within the rails once it has moved, and the offset equals `pt - base`.
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        for _ in 0..300 {
+            let base = 4.0 + (next() % 393) as f64 * 0.5; // 4.0 ..= 200.0 in half steps
+            let (mut pt, mut off) = (base, 0.0);
+            for _ in 0..60 {
+                let delta = [1.0, -1.0, 2.0, -0.5][(next() % 4) as usize];
+                let before = (pt, off);
+                match zoom_next(pt, base, delta) {
+                    Some((p, o)) => {
+                        assert!((6.0..=72.0).contains(&p), "base {base} pt {} delta {delta}: {p}", before.0);
+                        assert!(if delta > 0.0 { p > before.0 } else { p < before.0 }, "a step moves in its own direction");
+                        assert!((o - (p - base)).abs() < 1e-9, "offset is pt - base");
+                        assert!((effective_font_pt(base, o) - p).abs() < 1e-9, "the offset reproduces the size");
+                        pt = p; off = o;
+                    }
+                    None => {
+                        // Blocked only at a rail in the direction of travel.
+                        let cand = (pt + delta).clamp(6.0, 72.0);
+                        assert!(if delta > 0.0 { cand <= pt } else { cand >= pt }, "base {base} pt {pt} delta {delta} blocked for no reason");
+                    }
+                }
+            }
+        }
     }
 }
