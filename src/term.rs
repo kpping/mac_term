@@ -394,7 +394,7 @@ impl Term {
     }
 
     pub fn cluster(&self, ext: u16) -> &[char] {
-        if ext == 0 { &[] } else { &self.pool[ext as usize - 1] }
+        if ext == 0 { &[] } else { self.pool.get(ext as usize - 1).map_or(&[], |b| &b[..]) }
     }
 
     fn intern(&mut self, cluster: Vec<char>) -> u16 {
@@ -896,31 +896,6 @@ impl Term {
         self.grid[row].dirty = true;
     }
 
-    /// SARA AM (Thai U+0E33, Lao U+0EB3) is nikhahit + sara aa. As one glyph its ring hangs left of
-    /// the cell and is clipped, so after a consonant draw it as the compatibility decomposition:
-    /// the ring joins the consonant's cell (below any tone mark) and sara aa takes the next cell.
-    fn split_sara_am(&mut self, c: char) -> bool {
-        if self.cur_col == 0 || self.wrap_pending { return false; }
-        let (cons, tones, ring, aa) = match c {
-            '\u{0E33}' => ('\u{0E01}'..='\u{0E2E}', '\u{0E48}'..='\u{0E4B}', '\u{0E4D}', '\u{0E32}'),
-            '\u{0EB3}' => ('\u{0E81}'..='\u{0EAE}', '\u{0EC8}'..='\u{0ECB}', '\u{0ECD}', '\u{0EB2}'),
-            _ => return false,
-        };
-        let (row, col) = (self.cur_row, self.cur_col - 1);
-        let cell = self.grid[row].cells[col];
-        if !cons.contains(&cell.ch) || cell.attrs & (WIDE | WIDE_CONT) != 0 { return false; }
-        let mut cluster: Vec<char> = self.cluster(cell.ext).to_vec();
-        if cluster.len() >= 7 || cluster.contains(&ring) { return false; }
-        let at = cluster.iter().position(|c| tones.contains(c)).unwrap_or(cluster.len());
-        cluster.insert(at, ring);
-        let ext = self.intern(cluster);
-        self.grid[row].cells[col].ext = ext;
-        self.grid[row].dirty = true;
-        self.put(aa, 1);
-        self.last_printed = Some(aa);
-        true
-    }
-
     /// Grapheme joining: emoji ZWJ sequences, skin tone modifiers, flag pairs and VS16 belong to
     /// the previous cell instead of starting a new one. Returns true if `c` was consumed.
     fn join_cluster(&mut self, c: char) -> bool {
@@ -1289,7 +1264,7 @@ fn param_at(params: &Params, i: usize) -> Option<u16> {
 impl Perform for Term {
     fn print(&mut self, c: char) {
         let c = self.map_acs(c);
-        if self.split_sara_am(c) || self.join_cluster(c) { return; }
+        if self.join_cluster(c) { return; }
         match c.width() {
             Some(0) | None => self.attach_combining(c),
             Some(w) => { self.put(c, w); self.last_printed = Some(c); }
@@ -2230,30 +2205,38 @@ mod tests {
     }
 
     #[test]
-    fn sara_am_splits_into_ring_and_sara_aa() {
+    fn sara_am_stays_intact_for_erase_copy_and_search() {
         let mut t = Term::new(10, 2, 0);
         feed(&mut t, "น\u{0E49}\u{0E33}x");
         let c = &t.grid[0].cells;
-        assert_eq!(t.cluster(c[0].ext), &['\u{0E4D}', '\u{0E49}']); // ring below the tone mark
-        assert_eq!(c[1].ch, '\u{0E32}');
+        assert_eq!(c[0].ch, 'น');
+        assert_eq!(t.cluster(c[0].ext), &['\u{0E49}']);
+        assert_eq!(c[1].ch, '\u{0E33}');
         assert_eq!(c[2].ch, 'x');
-        // Not after a consonant: stays a single SARA AM cell.
+        assert_eq!(t.text_range((0, 0), (0, 2)), "น้ำx");
+        assert_eq!(t.find_all("น้ำ"), vec![(0, 0, 1)]);
+
+        // Erasing ำ with bash (\b\x1b[K) or cooked-mode cat (\b \b) leaves plain ช with no stale ring.
+        for erase in ["\x08\x1b[K", "\x08 \x08"] {
+            let mut t = Term::new(10, 2, 0);
+            feed(&mut t, &format!("ช\u{0E33}{erase}"));
+            assert_eq!(t.grid[0].cells[0].ch, 'ช');
+            assert_eq!(t.grid[0].cells[0].ext, 0, "erasing ำ with {erase:?} must not leave ํ on ช");
+            assert_eq!(t.grid[0].cells[1].ch, ' ');
+        }
+
+        // Lao ຳ behaves the same way.
         let mut t = Term::new(10, 2, 0);
-        feed(&mut t, "a\u{0E33}");
-        assert_eq!(t.grid[0].cells[1].ch, '\u{0E33}');
+        feed(&mut t, "ກ\u{0EB3}x");
+        assert_eq!(cells0(&t, 3), ["ກ", "\u{0EB3}", "x"]);
+        assert_eq!(t.text_range((0, 0), (0, 2)), "ກຳx");
+        assert_eq!(t.find_all("ກຳ"), vec![(0, 0, 1)]);
     }
 
     fn cells0(t: &Term, n: usize) -> Vec<String> {
         (0..n).map(|c| { let x = t.grid[0].cells[c];
             let mut s = String::from(x.ch); s.extend(t.cluster(x.ext));
             format!("{s}{}{}", if x.attrs & WIDE != 0 { "[W]" } else { "" }, if x.attrs & WIDE_CONT != 0 { "[c]" } else { "" }) }).collect()
-    }
-
-    #[test]
-    fn lao_sara_am_splits_too() {
-        let mut t = Term::new(10, 2, 0);
-        feed(&mut t, "ກ\u{0EB3}x");
-        assert_eq!(cells0(&t, 3), ["ກ\u{0ECD}", "\u{0EB2}", "x"]);
     }
 
     #[test]

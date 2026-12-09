@@ -85,6 +85,34 @@ const MATCH_BG: u32 = 0xe6c84a;
 const MATCH_CUR_BG: u32 = 0xff9a3c;
 const MATCH_FG: u32 = 0x000000;
 
+/// Cache key for a multi-char cluster (combining marks or a span-2 consonant+SARA AM pair),
+/// independent of any `Term`'s local pool. Holds the base char plus up to 9 extra chars.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct ClusterKey {
+    chars: [char; 10],
+    len: u8,
+    style: u8,
+    span: u8,
+}
+
+impl ClusterKey {
+    fn new(base: char, extra: &[char], style: u8, span: usize) -> ClusterKey {
+        debug_assert!(extra.len() <= 9);
+        let mut chars = ['\0'; 10];
+        chars[0] = base;
+        let n = extra.len().min(9);
+        chars[1..1 + n].copy_from_slice(&extra[..n]);
+        ClusterKey { chars, len: (1 + n) as u8, style, span: span as u8 }
+    }
+}
+
+/// Whether `(base, next)` is a Thai or Lao consonant followed by SARA AM (U+0E33 / U+0EB3),
+/// whose nikhahit ring overhangs the preceding consonant and must be rasterized across both cells.
+fn is_sara_am_pair(base: char, next: char) -> bool {
+    (('\u{0E01}'..='\u{0E2E}').contains(&base) && next == '\u{0E33}')
+        || (('\u{0E81}'..='\u{0EAE}').contains(&base) && next == '\u{0EB3}')
+}
+
 /// Font + glyph atlas for one backing scale. Shared by every window on that scale, so a second
 /// window or tab costs no extra atlas memory.
 struct GlyphSet {
@@ -94,7 +122,10 @@ struct GlyphSet {
     font: Font,
     atlas: Retained<ProtocolObject<dyn MTLTexture>>,
     atlas_size: usize,
-    cache: HashMap<u64, u32>, // (ch, ext, style, span) -> packed atlas origin
+    /// Plain single-char cells (`ext == 0`): (ch, style, span) -> packed atlas origin.
+    cache: HashMap<u64, u32>,
+    /// Combining clusters (`ext != 0`), keyed by actual chars so different windows never collide.
+    cluster_cache: HashMap<ClusterKey, u32>,
     next_slot: usize,
     /// Bumped whenever cached slots are invalidated; renderers rebuild when it changes.
     generation: u64,
@@ -236,7 +267,7 @@ impl Gpu {
         let atlas = make_atlas(&self.device, ATLAS_START).expect("atlas texture");
         self.sets.push(GlyphSet {
             scale, pt10, font: Font::new(cfg.font.as_deref(), pt10 as f64 / 10.0, scale, cfg.line_gap), atlas, atlas_size: ATLAS_START,
-            cache: HashMap::new(), next_slot: 0, generation: 0,
+            cache: HashMap::new(), cluster_cache: HashMap::new(), next_slot: 0, generation: 0,
         });
         self.sets.len() - 1
     }
@@ -247,13 +278,18 @@ impl Gpu {
         (self.sets[i].font.cell_w, self.sets[i].font.cell_h)
     }
 
-    /// Packed atlas origin for the cluster, rasterizing on a cache miss. The bool means the
-    /// atlas was reset/grown (earlier slots are invalid).
-    fn glyph(&mut self, si: usize, term: &Term, cell: &Cell, style: u8, span: usize) -> Option<(u32, bool)> {
+    /// Packed atlas origin for the glyph (`base` + `extra`), rasterizing on a cache miss.
+    /// The bool means the atlas was reset/grown (earlier slots are invalid).
+    fn glyph(&mut self, si: usize, base: char, extra: &[char], style: u8, span: usize) -> Option<(u32, bool)> {
         let device = self.device.clone();
         let set = &mut self.sets[si];
-        let key = (cell.ch as u64) << 32 | (cell.ext as u64) << 16 | (style as u64) << 4 | span as u64;
-        if let Some(&v) = set.cache.get(&key) { return Some((v, false)); }
+        let plain_key = (base as u64) << 16 | (style as u64) << 4 | span as u64;
+        let cluster_key = (!extra.is_empty()).then(|| ClusterKey::new(base, extra, style, span));
+        if let Some(ck) = cluster_key {
+            if let Some(&v) = set.cluster_cache.get(&ck) { return Some((v, false)); }
+        } else if let Some(&v) = set.cache.get(&plain_key) {
+            return Some((v, false));
+        }
         let (cw, ch) = (set.font.cell_w, set.font.cell_h);
         let per_row = set.atlas_size / cw;
         if per_row < 2 || set.atlas_size / ch == 0 { return None; }
@@ -267,6 +303,7 @@ impl Gpu {
                 }
             }
             set.cache.clear();
+            set.cluster_cache.clear();
             set.next_slot = 0;
             set.generation += 1;
             return Some((0, true));
@@ -274,8 +311,8 @@ impl Gpu {
         set.next_slot = slot + span;
         let (x, y) = ((slot % per_row) * cw, (slot / per_row) * ch);
         let mut text = String::with_capacity(8);
-        text.push(cell.ch);
-        text.extend(term.cluster(cell.ext));
+        text.push(base);
+        text.extend(extra.iter().copied());
         let bytes = set.font.rasterize(&text, style, span);
         let region = MTLRegion {
             origin: MTLOrigin { x, y, z: 0 },
@@ -286,7 +323,8 @@ impl Gpu {
                 region, 0, NonNull::new_unchecked(bytes.as_ptr() as *mut c_void), cw * span);
         }
         let packed = x as u32 | (y as u32) << 16;
-        set.cache.insert(key, packed);
+        if let Some(ck) = cluster_key { set.cluster_cache.insert(ck, packed); }
+        else { set.cache.insert(plain_key, packed); }
         Some((packed, false))
     }
 
@@ -301,20 +339,28 @@ impl Gpu {
         let row_hits = &vp.hits[lo..lo + vp.hits[lo..].iter().take_while(|h| h.0 == id).count()];
         let bar_start = term.cols.saturating_sub(vp.bar.len());
         let selected = |c: usize| vp.sel.is_some_and(|(s, e)| if vp.sel_rect { id >= s.0 && id <= e.0 && c >= s.1 && c <= e.1 } else { (id, c) >= s && (id, c) <= e });
+        let cell_at = |col: usize| -> (Cell, bool) {
+            let in_bar = row == 0 && !vp.bar.is_empty() && col >= bar_start;
+            if in_bar { return (vp.bar[col - bar_start], true); }
+            if overlay && col >= term.cur_col && col - term.cur_col < vp.preedit.len() {
+                return (vp.preedit[col - term.cur_col], false);
+            }
+            (src.get(col).copied().unwrap_or(Cell::BLANK), false)
+        };
+        let hit_kind = |col: usize, in_bar: bool| -> Option<bool> {
+            row_hits.iter().position(|h| !in_bar && col >= h.1 && col <= h.2)
+                .map(|k| vp.cur_hit == Some(lo + k))
+        };
         let mut skip = false;
+        let mut merged_buf = ['\0'; 9];
         for c in 0..term.cols {
             if skip {
-                // Covered by the wide quad of the icon to its left.
+                // Covered by the wide quad of the glyph to its left (Nerd Font icon or SARA AM pair).
                 skip = false;
                 r.shadow[row * term.cols + c] = Inst { pos: c as u32 | (row as u32) << 16, ..Inst::default() };
                 continue;
             }
-            let mut cell = src.get(c).copied().unwrap_or(Cell::BLANK);
-            if overlay && c >= term.cur_col && c - term.cur_col < vp.preedit.len() {
-                cell = vp.preedit[c - term.cur_col];
-            }
-            let in_bar = row == 0 && !vp.bar.is_empty() && c >= bar_start;
-            if in_bar { cell = vp.bar[c - bar_start]; }
+            let (mut cell, in_bar) = cell_at(c);
             // iTerm "bright bold": bold ANSI 0-7 -> 8-15, bold default text -> white.
             let bold = cell.attrs & BOLD != 0;
             let mut fg = match cell.fg.0 >> 24 {
@@ -331,8 +377,9 @@ impl Gpu {
                     Some(cc) => { fg = colors.cursor_text.unwrap_or(bg); bg = cc; }
                 }
             }
-            if let Some(k) = row_hits.iter().position(|h| !in_bar && c >= h.1 && c <= h.2) {
-                bg = if vp.cur_hit == Some(lo + k) { MATCH_CUR_BG } else { MATCH_BG };
+            let my_hit = hit_kind(c, in_bar);
+            if let Some(is_cur) = my_hit {
+                bg = if is_cur { MATCH_CUR_BG } else { MATCH_BG };
                 fg = MATCH_FG;
             }
             if selected(c) { bg = colors.sel_bg; fg = colors.sel_fg; }
@@ -340,6 +387,30 @@ impl Gpu {
                 fg = (((fg >> 16 & 255) * 6 / 10) << 16) | (((fg >> 8 & 255) * 6 / 10) << 8) | ((fg & 255) * 6 / 10);
             }
             let mut span = if cell.attrs & WIDE_CONT != 0 { 0 } else if cell.attrs & WIDE != 0 { 2 } else { 1 };
+            let mut merged_len = 0usize;
+            // Thai/Lao SARA AM (ำ / ຳ) overhangs the preceding consonant: rasterize consonant +
+            // marks + ำ as one span-2 glyph so the ring is never clipped while keeping the grid
+            // text intact for erase, copy and search.
+            if span == 1 && c + 1 < term.cols && cell.attrs & CONCEAL == 0 && !is_cursor && cursor != Some(c + 1) {
+                let (next, next_in_bar) = cell_at(c + 1);
+                if is_sara_am_pair(cell.ch, next.ch)
+                    && next_in_bar == in_bar
+                    && next.attrs == cell.attrs && next.fg == cell.fg && next.bg == cell.bg
+                    && selected(c) == selected(c + 1)
+                    && hit_kind(c + 1, next_in_bar) == my_hit
+                {
+                    let c_ext = term.cluster(cell.ext);
+                    let n_ext = term.cluster(next.ext);
+                    if c_ext.len() + 1 + n_ext.len() <= merged_buf.len() {
+                        merged_buf[..c_ext.len()].copy_from_slice(c_ext);
+                        merged_buf[c_ext.len()] = next.ch;
+                        merged_buf[c_ext.len() + 1..c_ext.len() + 1 + n_ext.len()].copy_from_slice(n_ext);
+                        merged_len = c_ext.len() + 1 + n_ext.len();
+                        span = 2;
+                        skip = true;
+                    }
+                }
+            }
             // Nerd Font style icons (private use, except powerline) are wider than a cell: when the
             // next cell is an untouched blank, let the icon use both, like iTerm2 and kitty.
             let u = cell.ch as u32;
@@ -361,10 +432,11 @@ impl Gpu {
             if cell.attrs & ITALIC != 0 { style |= STYLE_ITALIC; }
             if cell.attrs & UNDERLINE != 0 { style |= STYLE_UNDERLINE | (((cell.attrs & UL_MASK) >> UL_SHIFT) as u8) << STYLE_UL_SHIFT; }
             if cell.attrs & STRIKE != 0 { style |= STYLE_STRIKE; }
-            let blank = cell.ch == ' ' && cell.ext == 0 && style & (STYLE_UNDERLINE | STYLE_STRIKE) == 0;
+            let extra = if merged_len > 0 { &merged_buf[..merged_len] } else { term.cluster(cell.ext) };
+            let blank = cell.ch == ' ' && extra.is_empty() && style & (STYLE_UNDERLINE | STYLE_STRIKE) == 0;
             let (mut slot, mut has) = (0u32, 0u32);
             if span != 0 && !blank {
-                if let Some((s, rst)) = self.glyph(si, term, &cell, style, span) {
+                if let Some((s, rst)) = self.glyph(si, cell.ch, extra, style, span) {
                     reset |= rst;
                     slot = s; has = 1;
                 }
@@ -477,7 +549,7 @@ impl Gpu {
 
 #[cfg(test)]
 mod geometry_tests {
-    use super::drawable_matches_vp;
+    use super::*;
 
     #[test]
     fn drawable_size_must_match_viewport_pixels() {
@@ -486,6 +558,104 @@ mod geometry_tests {
         assert!(!drawable_matches_vp((1600, 1144), (1600.0, 1200.0)), "28pt tab-bar mismatch must be rejected");
         assert!(!drawable_matches_vp((800, 600), (1600.0, 1200.0)), "1x vs 2x scale mismatch must be rejected");
         assert!(!drawable_matches_vp((0, 0), (1.0, 1.0)));
+    }
+
+    #[test]
+    fn shared_atlas_does_not_collide_clusters_across_terms() {
+        let Some(mut gpu) = Gpu::new() else {
+            eprintln!("skipping shared_atlas_does_not_collide_clusters_across_terms: no Metal device");
+            return;
+        };
+        let si = gpu.set_index(2.0, 13.0);
+        let feed = |t: &mut Term, s: &str| {
+            let mut p = vte::Parser::new();
+            p.advance(t, s.as_bytes());
+        };
+        let glyph_of = |gpu: &mut Gpu, t: &Term, cell: &Cell, style: u8, span: usize| {
+            gpu.glyph(si, cell.ch, t.cluster(cell.ext), style, span).unwrap().0
+        };
+        // Two independent windows/tabs that both assign ext=1 and ext=2 to different Thai marks:
+        let mut tab_a = Term::new(20, 4, 100);
+        let mut tab_b = Term::new(20, 4, 100);
+        feed(&mut tab_a, "ร์ช้");
+        feed(&mut tab_b, "สรุปช\u{0E4D}");
+
+        let cell_a_ro = tab_a.grid[0].cells[0]; // ร + ์ (ext == 1)
+        let cell_b_ro = tab_b.grid[0].cells[1]; // ร + ุ (ext == 1)
+        assert_eq!((cell_a_ro.ch, cell_b_ro.ch), ('ร', 'ร'));
+        assert_eq!(cell_a_ro.ext, cell_b_ro.ext, "both tabs reuse the same local pool index");
+
+        let slot_a_ro = glyph_of(&mut gpu, &tab_a, &cell_a_ro, 0, 1);
+        let slot_b_ro = glyph_of(&mut gpu, &tab_b, &cell_b_ro, 0, 1);
+        assert_ne!(slot_a_ro, slot_b_ro, "รุ must not reuse ร์'s atlas slot across tabs");
+
+        let cell_a_cho = tab_a.grid[0].cells[1]; // ช + ้ (ext == 2)
+        let cell_b_cho = tab_b.grid[0].cells[3]; // ช + ํ (ext == 2)
+        assert_eq!((cell_a_cho.ch, cell_b_cho.ch), ('ช', 'ช'));
+        assert_eq!(cell_a_cho.ext, cell_b_cho.ext);
+
+        let slot_a_cho = glyph_of(&mut gpu, &tab_a, &cell_a_cho, 0, 1);
+        let slot_b_cho = glyph_of(&mut gpu, &tab_b, &cell_b_cho, 0, 1);
+        assert_ne!(slot_a_cho, slot_b_cho, "ชํ must not reuse ช้'s atlas slot across tabs");
+
+        // Same-Term RIS (ESC c) resets the pool and reuses ext=1; must not collide with pre-RIS slot.
+        let mut tab_ris = Term::new(20, 4, 100);
+        feed(&mut tab_ris, "ร์");
+        let before_ris = glyph_of(&mut gpu, &tab_ris, &tab_ris.grid[0].cells[0], 0, 1);
+        feed(&mut tab_ris, "\x1bcรุ");
+        let after_ris = glyph_of(&mut gpu, &tab_ris, &tab_ris.grid[0].cells[0], 0, 1);
+        assert_ne!(before_ris, after_ris, "รุ after RIS must not reuse pre-RIS ร์ slot");
+
+        // Style and span variations must get distinct slots.
+        let slot_b_ro_bold = glyph_of(&mut gpu, &tab_b, &cell_b_ro, STYLE_BOLD, 1);
+        let slot_b_ro_wide = glyph_of(&mut gpu, &tab_b, &cell_b_ro, 0, 2);
+        assert_ne!(slot_b_ro, slot_b_ro_bold, "bold cluster must not alias regular cluster");
+        assert_ne!(slot_b_ro, slot_b_ro_wide, "span-2 cluster must not alias span-1 cluster");
+
+        // Identical cluster in a third tab with a different local ext index still hits the cache.
+        let mut tab_c = Term::new(20, 4, 100);
+        feed(&mut tab_c, "กิรุ");
+        let cell_c_ro = tab_c.grid[0].cells[1]; // ร + ุ (ext == 2, whereas tab_b had ext == 1)
+        assert_ne!(cell_c_ro.ext, cell_b_ro.ext);
+        let slot_c_ro = glyph_of(&mut gpu, &tab_c, &cell_c_ro, 0, 1);
+        assert_eq!(slot_c_ro, slot_b_ro, "same cluster across tabs should share one atlas slot");
+    }
+
+    #[test]
+    fn sara_am_renders_as_span2_when_eligible() {
+        let Some(mut gpu) = Gpu::new() else {
+            eprintln!("skipping sara_am_renders_as_span2_when_eligible: no Metal device");
+            return;
+        };
+        let si = gpu.set_index(2.0, 13.0);
+        let mut term = Term::new(20, 2, 0);
+        let mut p = vte::Parser::new();
+        // น้ำ (cols 0-1), ชำ (cols 2-3), ກຳ (cols 4-5), aำ (cols 6-7, not a consonant)
+        p.advance(&mut term, "น้ำชำກຳaำ".as_bytes());
+        let mut r = Renderer::new(CAMetalLayer::new(), &gpu);
+        r.shadow = vec![Inst::default(); term.cols * term.rows];
+        r.cols = term.cols;
+        let colors = FrameColors::from_term(&term);
+        let base_vp = ViewParams {
+            offset: 0, sel: None, sel_rect: false, preedit: &[], hits: &[], cur_hit: None,
+            bar: &[], font_pt: 13.0, cursor_shape: crate::config::CursorShape::Block, cursor_on: false,
+        };
+        gpu.build_row(&mut r, si, &term, &colors, 0, None, &base_vp);
+        let span_at = |r: &Renderer, c: usize| r.shadow[c].sg & 0xff;
+        assert_eq!((span_at(&r, 0), span_at(&r, 1)), (2, 0), "น้ำ merges into span 2");
+        assert_eq!((span_at(&r, 2), span_at(&r, 3)), (2, 0), "ชำ merges into span 2");
+        assert_eq!((span_at(&r, 4), span_at(&r, 5)), (2, 0), "Lao ກຳ merges into span 2");
+        assert_eq!((span_at(&r, 6), span_at(&r, 7)), (1, 1), "non-consonant + ำ stays span 1");
+
+        // Cursor on either cell disables merging for that pair so the cursor stays single-cell.
+        gpu.build_row(&mut r, si, &term, &colors, 0, Some(3), &base_vp);
+        assert_eq!((span_at(&r, 2), span_at(&r, 3)), (1, 1), "cursor on ำ splits pair back to span 1");
+        assert_eq!((span_at(&r, 0), span_at(&r, 1)), (2, 0), "other pairs still merge");
+
+        // Partial selection across the pair disables merging for that pair.
+        let sel_vp = ViewParams { sel: Some(((0, 0), (0, 0))), ..base_vp };
+        gpu.build_row(&mut r, si, &term, &colors, 0, None, &sel_vp);
+        assert_eq!((span_at(&r, 0), span_at(&r, 1)), (1, 1), "partial selection splits pair back to span 1");
     }
 }
 

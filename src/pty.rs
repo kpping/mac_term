@@ -69,6 +69,12 @@ impl Pty {
         match pid {
             -1 => Err(io::Error::last_os_error()),
             0 => unsafe {
+                // Enable UTF-8 erase in canonical mode before execve so the child's shell inherits it.
+                let mut tio: libc::termios = std::mem::zeroed();
+                if libc::tcgetattr(0, &mut tio) == 0 {
+                    tio.c_iflag |= libc::IUTF8;
+                    libc::tcsetattr(0, libc::TCSANOW, &tio);
+                }
                 if let Some(d) = &c_cwd { libc::chdir(d.as_ptr()); }
                 // The app ignores SIGCHLD to auto-reap; ignored signals survive exec, so undo it.
                 libc::sigaction(libc::SIGCHLD, &sa_dfl, std::ptr::null_mut());
@@ -284,6 +290,25 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "timeout; screen was:\n{t}");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn pty_enables_iutf8() {
+        let argv = ["sh".to_string(), "-c".to_string(), "stty -a; echo DONE".to_string()];
+        let pty = Pty::spawn_with("/bin/sh", &argv, &[], None, 80, 10, 0, 0).unwrap();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !String::from_utf8_lossy(&out).contains("DONE") {
+            match pty.read(&mut buf) {
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(_) => break,
+            }
+            assert!(std::time::Instant::now() < deadline, "timeout; output was: {:?}", String::from_utf8_lossy(&out));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let s = String::from_utf8_lossy(&out);
+        assert!(s.contains(" iutf8") && !s.contains("-iutf8"), "expected iutf8 in stty -a, got:\n{s}");
     }
 
     /// Rust ignores SIGPIPE at startup and ignored signals survive exec. The child must get the
