@@ -216,11 +216,20 @@ fn refresh_tab_numbers(mtm: MainThreadMarker) {
     }
 }
 
-/// The terminal window actions should apply to: key, else main, else any.
+/// The terminal window actions should apply to: key, else main, else frontmost (z-order)
+/// non-minimized, else any.
 fn reference_window(app: &NSApplication) -> Option<Retained<NSWindow>> {
-    app.keyWindow().filter(|w| win_id_of(w).is_some())
-        .or_else(|| app.mainWindow().filter(|w| win_id_of(w).is_some()))
-        .or_else(|| app.windows().iter().find(|w| win_id_of(w).is_some()))
+    let key = app.keyWindow().filter(|w| win_id_of(w).is_some());
+    let main = app.mainWindow().filter(|w| win_id_of(w).is_some());
+    let tup = |w: &Retained<NSWindow>| win_id_of(w).map(|i| (i, w.isMiniaturized()));
+    let ordered_wins: Vec<Retained<NSWindow>> = NSWindow::windowNumbersWithOptions(NSWindowNumberListOptions::empty(), app.mtm())
+        .map(|nums| nums.iter().filter_map(|n| app.windowWithWindowNumber(n.integerValue())).collect())
+        .unwrap_or_default();
+    let ordered: Vec<(u64, bool)> = ordered_wins.iter().filter_map(tup).collect();
+    let all_wins: Vec<Retained<NSWindow>> = app.windows().iter().collect();
+    let all: Vec<(u64, bool)> = all_wins.iter().filter_map(tup).collect();
+    let id = pick_reference_id(key.as_ref().and_then(|w| win_id_of(w)), main.as_ref().and_then(|w| win_id_of(w)), &ordered, &all)?;
+    key.into_iter().chain(main).chain(ordered_wins).chain(all_wins).find(|w| win_id_of(w) == Some(id))
 }
 
 /// Context handed to a PTY read source; freed by its cancel handler.
@@ -1845,6 +1854,11 @@ define_class!(
     unsafe impl NSObjectProtocol for AppDelegate {}
 
     unsafe impl NSApplicationDelegate for AppDelegate {
+        #[unsafe(method_id(applicationDockMenu:))]
+        fn dock_menu(&self, _sender: &NSApplication) -> Option<Retained<NSMenu>> {
+            Some(build_dock_menu(self.mtm(), self, crate::config::get()))
+        }
+
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn should_terminate_after_last_window(&self, _app: &NSApplication) -> bool { true }
 
@@ -2280,6 +2294,12 @@ fn open_window(mtm: MainThreadMarker, mode: Open, explicit_profile: Option<Optio
     // The window to inherit size/cwd from and to attach a tab to: the key window, else the main
     // window, else any terminal window (e.g. New Tab from the Dock while another app is frontmost).
     let key = reference_window(&app);
+    // Activate first so key status is not restored to a previously key window, and
+    // deminiaturize/makeFirstResponder take effect on an active app (e.g. from the Dock menu).
+    if !app.isActive() {
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+    }
     // A new shell starts where the current one is, and a new tab keeps a pinned profile.
     let reference = key.as_ref().and_then(|w| win_id_of(w)).and_then(|id| with_win(id, |w| {
         // The shell's own OSC 7 report wins (it follows `cd` inside subshells too); else ask the OS.
@@ -2391,6 +2411,7 @@ fn open_window(mtm: MainThreadMarker, mode: Open, explicit_profile: Option<Optio
 
     match (mode, key.as_ref()) {
         (Open::Tab, Some(parent)) => {
+            if parent.isMiniaturized() { parent.deminiaturize(None); }
             parent.addTabbedWindow_ordered(&window, NSWindowOrderingMode::Above);
         }
         (_, Some(parent)) => {
@@ -2451,6 +2472,16 @@ extern "C" fn run_script_step(_: *mut c_void) {
             let target: &AnyObject = d.as_ref();
             let sel = if action == 'W' { sel!(newWindow:) } else { sel!(newTab:) };
             eprintln!("sendAction {:?} handled={}", sel, unsafe { app.sendAction_to_from(sel, Some(target), None) });
+        },
+        'D' => if let Some(d) = app.delegate() {
+            let target: &AnyObject = d.as_ref();
+            let menu: Option<Retained<NSMenu>> = unsafe { msg_send![target, applicationDockMenu: &*app] };
+            let first = menu.as_ref().and_then(|m| m.itemAtIndex(0));
+            let title = first.as_ref().map(|i| i.title().to_string()).unwrap_or_default();
+            let ok = first.as_ref().is_some_and(|i| title == "New Window" && i.action() == Some(sel!(newWindow:)));
+            let n = menu.as_ref().map(|m| m.numberOfItems()).unwrap_or(0);
+            eprintln!("DOCK_MENU ok={ok} items={n} title={title}");
+            if let (true, Some(m)) = (ok, menu.as_ref()) { m.performActionForItemAtIndex(0); }
         },
         'K' => {
             // Exactly what the tab bar's "+" does, minus needing the app to be frontmost.
@@ -2537,9 +2568,59 @@ pub fn run(initial_profile: Option<String>) {
         SCRIPT.with(|s| *s.borrow_mut() = script.split(',').filter_map(|x| x.trim().chars().next()).collect());
         unsafe { dispatch_after_f(dispatch_time(0, 1_500_000_000), &_dispatch_main_q, std::ptr::null_mut(), run_script_step); }
     }
-    #[allow(deprecated)]
-    app.activateIgnoringOtherApps(true);
     app.run();
+}
+
+/// Pure description of the Dock icon menu (testable without AppKit).
+#[derive(Debug, PartialEq, Eq)]
+enum DockMenuItem {
+    Action { title: String, action: Sel, tag: isize },
+    Separator,
+    Submenu { title: String, items: Vec<DockMenuItem> },
+}
+
+fn dock_menu_spec(profile_names: &[&str]) -> Vec<DockMenuItem> {
+    let act = |title: &str, action: Sel, tag: isize| DockMenuItem::Action { title: title.to_string(), action, tag };
+    let mut v = vec![act("New Window", sel!(newWindow:), 0), act("New Tab", sel!(newTab:), 0)];
+    if !profile_names.is_empty() {
+        for (title, action) in [("New Window with Profile", sel!(newWindowWithProfile:)), ("New Tab with Profile", sel!(newTabWithProfile:))] {
+            let mut items = vec![act("Default", action, -1), DockMenuItem::Separator];
+            items.extend(profile_names.iter().enumerate().map(|(i, n)| act(n, action, i as isize)));
+            v.push(DockMenuItem::Submenu { title: title.to_string(), items });
+        }
+    }
+    v
+}
+
+fn dock_menu_item(mtm: MainThreadMarker, delegate: &AppDelegate, spec: &DockMenuItem) -> Retained<NSMenuItem> {
+    match spec {
+        DockMenuItem::Action { title, action, tag } => {
+            let i = menu_item(mtm, title, *action, "");
+            unsafe { i.setTarget(Some(delegate)) };
+            i.setTag(*tag);
+            i
+        }
+        DockMenuItem::Separator => NSMenuItem::separatorItem(mtm),
+        DockMenuItem::Submenu { title, items } => {
+            let children: Vec<Retained<NSMenuItem>> = items.iter().map(|c| dock_menu_item(mtm, delegate, c)).collect();
+            submenu_item(mtm, title, &children)
+        }
+    }
+}
+
+fn build_dock_menu(mtm: MainThreadMarker, delegate: &AppDelegate, cfg: &crate::config::Config) -> Retained<NSMenu> {
+    let names: Vec<&str> = cfg.profiles.iter().map(|p| p.name.as_str()).collect();
+    let menu = NSMenu::new(mtm);
+    for it in dock_menu_spec(&names) { menu.addItem(&dock_menu_item(mtm, delegate, &it)); }
+    menu
+}
+
+/// Reference window choice. Priority: key > main > first non-minimized in `ordered` (front-to-back)
+/// > first in `ordered` > first non-minimized in `all` > first in `all`. Tuples: `(win_id, minimized)`.
+fn pick_reference_id(key: Option<u64>, main: Option<u64>, ordered: &[(u64, bool)], all: &[(u64, bool)]) -> Option<u64> {
+    key.or(main)
+        .or_else(|| ordered.iter().find(|w| !w.1).or(ordered.first()).map(|w| w.0))
+        .or_else(|| all.iter().find(|w| !w.1).or(all.first()).map(|w| w.0))
 }
 
 #[cfg(test)]
@@ -3129,6 +3210,97 @@ mod profile_tests {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod dock_menu_tests {
+    use super::*;
+    use objc2::ClassType;
+
+    fn act(title: &str, action: Sel, tag: isize) -> DockMenuItem {
+        DockMenuItem::Action { title: title.to_string(), action, tag }
+    }
+
+    #[test]
+    fn dock_menu_spec_without_profiles() {
+        assert_eq!(dock_menu_spec(&[]), vec![
+            act("New Window", sel!(newWindow:), 0),
+            act("New Tab", sel!(newTab:), 0),
+        ]);
+    }
+
+    #[test]
+    fn dock_menu_spec_with_profiles() {
+        let sub = |title: &str, a: Sel| DockMenuItem::Submenu { title: title.to_string(), items: vec![
+            act("Default", a, -1),
+            DockMenuItem::Separator,
+            act("work", a, 0),
+            act("prod", a, 1),
+        ]};
+        assert_eq!(dock_menu_spec(&["work", "prod"]), vec![
+            act("New Window", sel!(newWindow:), 0),
+            act("New Tab", sel!(newTab:), 0),
+            sub("New Window with Profile", sel!(newWindowWithProfile:)),
+            sub("New Tab with Profile", sel!(newTabWithProfile:)),
+        ]);
+    }
+
+    #[test]
+    fn dock_menu_spec_preserves_order_and_unicode_names() {
+        let names = ["งาน", "zeta", "🚀 Prod", "alpha"];
+        let spec = dock_menu_spec(&names);
+        assert_eq!(spec.len(), 4);
+        assert_eq!(spec[0], act("New Window", sel!(newWindow:), 0));
+        assert_eq!(spec[1], act("New Tab", sel!(newTab:), 0));
+        for (idx, (title, sel)) in [("New Window with Profile", sel!(newWindowWithProfile:)),
+                                    ("New Tab with Profile", sel!(newTabWithProfile:))].into_iter().enumerate() {
+            match &spec[2 + idx] {
+                DockMenuItem::Submenu { title: t, items } => {
+                    assert_eq!(t, title);
+                    assert_eq!(items.len(), 2 + names.len());
+                    assert_eq!(items[0], act("Default", sel, -1));
+                    assert_eq!(items[1], DockMenuItem::Separator);
+                    for (i, n) in names.iter().enumerate() {
+                        assert_eq!(items[2 + i], act(n, sel, i as isize));
+                    }
+                }
+                other => panic!("expected submenu, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn pick_reference_id_priority() {
+        // key wins over everything, even when absent from ordered/all
+        assert_eq!(pick_reference_id(Some(9), Some(2), &[(1, false)], &[(1, false)]), Some(9));
+        assert_eq!(pick_reference_id(Some(9), None, &[(1, false)], &[(1, false)]), Some(9));
+        assert_eq!(pick_reference_id(Some(9), None, &[], &[]), Some(9));
+        assert_eq!(pick_reference_id(None, Some(7), &[], &[]), Some(7));
+        // key/main win even when their own id is miniaturized in ordered/all
+        assert_eq!(pick_reference_id(Some(9), Some(2), &[(9, true), (1, false)], &[(9, true), (1, false)]), Some(9));
+        assert_eq!(pick_reference_id(None, Some(2), &[(2, true), (1, false)], &[(2, true), (1, false)]), Some(2));
+        // main wins next, even when absent from ordered/all
+        assert_eq!(pick_reference_id(None, Some(7), &[(1, false)], &[(1, false)]), Some(7));
+        // frontmost non-minimized in ordered (skips minimized front window)
+        assert_eq!(pick_reference_id(None, None, &[(1, true), (2, false), (3, false)], &[(5, false)]), Some(2));
+        // all minimized in ordered: first in ordered
+        assert_eq!(pick_reference_id(None, None, &[(4, true), (3, true)], &[(5, false)]), Some(4));
+        // empty ordered: first non-minimized in all
+        assert_eq!(pick_reference_id(None, None, &[], &[(5, true), (6, false), (7, false)]), Some(6));
+        // empty ordered, all minimized: first in all
+        assert_eq!(pick_reference_id(None, None, &[], &[(5, true), (6, true)]), Some(5));
+        // empty inputs
+        assert_eq!(pick_reference_id(None, None, &[], &[]), None);
+    }
+
+    #[test]
+    fn app_delegate_responds_to_application_dock_menu() {
+        let cls = AppDelegate::class();
+        for s in [sel!(applicationDockMenu:), sel!(newWindow:), sel!(newTab:),
+                  sel!(newWindowWithProfile:), sel!(newTabWithProfile:)] {
+            assert!(cls.responds_to(s), "AppDelegate must respond to {s:?}");
         }
     }
 }
