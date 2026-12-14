@@ -2294,12 +2294,6 @@ fn open_window(mtm: MainThreadMarker, mode: Open, explicit_profile: Option<Optio
     // The window to inherit size/cwd from and to attach a tab to: the key window, else the main
     // window, else any terminal window (e.g. New Tab from the Dock while another app is frontmost).
     let key = reference_window(&app);
-    // Activate first so key status is not restored to a previously key window, and
-    // deminiaturize/makeFirstResponder take effect on an active app (e.g. from the Dock menu).
-    if !app.isActive() {
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
-    }
     // A new shell starts where the current one is, and a new tab keeps a pinned profile.
     let reference = key.as_ref().and_then(|w| win_id_of(w)).and_then(|id| with_win(id, |w| {
         // The shell's own OSC 7 report wins (it follows `cd` inside subshells too); else ask the OS.
@@ -2323,117 +2317,133 @@ fn open_window(mtm: MainThreadMarker, mode: Open, explicit_profile: Option<Optio
     };
     let theme = cfg.resolve_theme(profile);
 
-    let id = NEXT_ID.with(|n| { let v = n.get(); n.set(v + 1); v });
-    let scale = key.as_ref().map(|w| w.backingScaleFactor())
-        .or_else(|| NSScreen::mainScreen(mtm).map(|s| s.backingScaleFactor()))
-        .unwrap_or(2.0);
-    let Some((cw, ch)) = with_gpu(|g| g.cell_px(scale, theme.font_size)) else { return };
-    let pad = pad_px(scale);
-    // Same size as the current window; otherwise an 80x24 grid using the real font metrics.
-    let (w, h) = match key.as_ref().and_then(|k| k.contentView()) {
-        Some(v) => { let s = v.bounds().size; (s.width, s.height) }
-        None => ((80.0 * cw as f64 + 2.0 * pad.0) / scale, (24.0 * ch as f64 + 2.0 * pad.1) / scale),
-    };
+    let build = || {
+        let id = NEXT_ID.with(|n| { let v = n.get(); n.set(v + 1); v });
+        let scale = key.as_ref().map(|w| w.backingScaleFactor())
+            .or_else(|| NSScreen::screens(mtm).firstObject().map(|s| s.backingScaleFactor()))
+            .or_else(|| NSScreen::mainScreen(mtm).map(|s| s.backingScaleFactor()))
+            .unwrap_or(2.0);
+        let Some((cw, ch)) = with_gpu(|g| g.cell_px(scale, theme.font_size)) else { return None };
+        let pad = pad_px(scale);
+        // Same size as the current window; otherwise an 80x24 grid using the real font metrics.
+        let (w, h) = match key.as_ref().and_then(|k| k.contentView()) {
+            Some(v) => { let s = v.bounds().size; (s.width, s.height) }
+            None => ((80.0 * cw as f64 + 2.0 * pad.0) / scale, (24.0 * ch as f64 + 2.0 * pad.1) / scale),
+        };
 
-    let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable
-        | NSWindowStyleMask::Miniaturizable | NSWindowStyleMask::Resizable;
-    let window = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
-            mtm.alloc(), NSRect::new(NSPoint::new(200.0, 200.0), NSSize::new(w, h)),
-            style, NSBackingStoreType::Buffered, false,
-        )
-    };
-    window.setTitle(ns_string!("mTerm"));
-    unsafe { window.setReleasedWhenClosed(false) };
-    window.setTabbingIdentifier(ns_string!("mterm"));
+        let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Miniaturizable | NSWindowStyleMask::Resizable;
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                mtm.alloc(), NSRect::new(NSPoint::new(200.0, 200.0), NSSize::new(w, h)),
+                style, NSBackingStoreType::Buffered, false,
+            )
+        };
+        window.setTitle(ns_string!("mTerm"));
+        unsafe { window.setReleasedWhenClosed(false) };
+        window.setTabbingIdentifier(ns_string!("mterm"));
 
-    let view: Retained<TermView> = unsafe {
-        let this = mtm.alloc::<TermView>().set_ivars(ViewIvars { id: StdCell::new(id) });
-        msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(w, h))]
-    };
-    view.setWantsLayer(true);
-    view.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }, unsafe { NSPasteboardTypeString }]));
-    window.setContentView(Some(&view));
-    let (overlay, badge_label, accent_bar) = make_overlay(mtm, &view);
-    // Mouse-moved events for DECSET 1003, only while this window is key and only over the view.
-    unsafe {
-        let area = NSTrackingArea::initWithRect_options_owner_userInfo(
-            mtm.alloc(), NSRect::ZERO,
-            NSTrackingAreaOptions::MouseMoved | NSTrackingAreaOptions::ActiveInKeyWindow | NSTrackingAreaOptions::InVisibleRect,
-            Some(&view), None);
-        view.addTrackingArea(&area);
-    }
-    let layer: Retained<CAMetalLayer> = unsafe {
-        let l: Retained<AnyObject> = msg_send![&*view, layer];
-        Retained::cast_unchecked(l)
-    };
-    let Some(rend) = with_gpu(|g| Renderer::new(layer, g)) else { return };
-
-    let (cols, rows) = ((((w * scale - 2.0 * pad.0) as usize) / cw).max(2), (((h * scale - 2.0 * pad.1) as usize) / ch).max(1));
-    let (xpx, ypx) = pixel_size(cols, rows, (cw, ch));
-    let Ok(pty) = Pty::spawn(cols as u16, rows as u16, xpx, ypx, cwd.as_deref()) else { return };
-    let fd = pty.fd;
-
-    let delegate: Retained<WinDelegate> = unsafe {
-        let this = mtm.alloc::<WinDelegate>().set_ivars(StdCell::new(id));
-        msg_send![super(this), init]
-    };
-    window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-
-    // Read source: wakes this process only when this shell has output.
-    let src = unsafe {
-        let src = dispatch_source_create(&_dispatch_source_type_read, fd as usize, 0, &_dispatch_main_q);
-        dispatch_set_context(src, Box::into_raw(Box::new(SrcCtx { id, fd })).cast());
-        dispatch_source_set_event_handler_f(src, on_pty_readable);
-        dispatch_source_set_cancel_handler_f(src, on_pty_cancel);
-        src
-    };
-
-    WINS.with(|m| m.borrow_mut().insert(id, Win {
-        id, term: {
-            let mut t = Term::new(cols, rows, cfg.scrollback);
-            t.base_palette = Box::new(build_palette_from(&theme.ansi));
-            t.theme = theme.clone();
-            t.cell_px = (cw, ch);
-            t
-        }, parser: vte::Parser::new(), pty, rend,
-        window: window.clone(), _delegate: delegate, src,
-        px: (w * scale, h * scale), scale, cell: (cw, ch), pad,
-        offset: 0, font_pt: theme.font_size, profile_source: source, zoom_offset: 0.0,
-        _overlay: overlay, badge_label, accent_bar, drawn: (0, 0), search: None, sel: None, anchor: None, rect_drag: false, scroll_acc: 0.0, scroll_acc_x: 0.0, mouse_btn: None,
-        last_mouse_cell: None, last_mouse_mode: MouseMode::Off, keeping_awake: false, last_notify: None,
-        last_draw: std::time::Instant::now(), last_input: None, draw_pending: false, sync_wait: false, blink_on: true, blink_pending: false, agent: AgentState::None, agent_unseen: false, tab_number: None,
-        autoscroll: 0, autoscroll_pending: false, drag_col: 0,
-        marked: String::new(), preedit: Vec::new(), frames: 0, shrunk: false,
-        show_retry_pending: false, show_retries: 0,
-    }));
-    unsafe { dispatch_resume(src) };
-
-    match (mode, key.as_ref()) {
-        (Open::Tab, Some(parent)) => {
-            if parent.isMiniaturized() { parent.deminiaturize(None); }
-            parent.addTabbedWindow_ordered(&window, NSWindowOrderingMode::Above);
+        let view: Retained<TermView> = unsafe {
+            let this = mtm.alloc::<TermView>().set_ivars(ViewIvars { id: StdCell::new(id) });
+            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(w, h))]
+        };
+        view.setWantsLayer(true);
+        view.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }, unsafe { NSPasteboardTypeString }]));
+        window.setContentView(Some(&view));
+        let (overlay, badge_label, accent_bar) = make_overlay(mtm, &view);
+        // Mouse-moved events for DECSET 1003, only while this window is key and only over the view.
+        unsafe {
+            let area = NSTrackingArea::initWithRect_options_owner_userInfo(
+                mtm.alloc(), NSRect::ZERO,
+                NSTrackingAreaOptions::MouseMoved | NSTrackingAreaOptions::ActiveInKeyWindow | NSTrackingAreaOptions::InVisibleRect,
+                Some(&view), None);
+            view.addTrackingArea(&area);
         }
-        (_, Some(parent)) => {
-            // Offset from the current window so they don't stack exactly.
-            let f = parent.frame();
-            window.setFrameOrigin(NSPoint::new(f.origin.x + 26.0, f.origin.y - 26.0));
+        let layer: Retained<CAMetalLayer> = unsafe {
+            let l: Retained<AnyObject> = msg_send![&*view, layer];
+            Retained::cast_unchecked(l)
+        };
+        let Some(rend) = with_gpu(|g| Renderer::new(layer, g)) else { return None };
+
+        let (cols, rows) = ((((w * scale - 2.0 * pad.0) as usize) / cw).max(2), (((h * scale - 2.0 * pad.1) as usize) / ch).max(1));
+        let (xpx, ypx) = pixel_size(cols, rows, (cw, ch));
+        let Ok(pty) = Pty::spawn(cols as u16, rows as u16, xpx, ypx, cwd.as_deref()) else { return None };
+        let fd = pty.fd;
+
+        let delegate: Retained<WinDelegate> = unsafe {
+            let this = mtm.alloc::<WinDelegate>().set_ivars(StdCell::new(id));
+            msg_send![super(this), init]
+        };
+        window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+
+        // Read source: wakes this process only when this shell has output.
+        let src = unsafe {
+            let src = dispatch_source_create(&_dispatch_source_type_read, fd as usize, 0, &_dispatch_main_q);
+            dispatch_set_context(src, Box::into_raw(Box::new(SrcCtx { id, fd })).cast());
+            dispatch_source_set_event_handler_f(src, on_pty_readable);
+            dispatch_source_set_cancel_handler_f(src, on_pty_cancel);
+            src
+        };
+
+        WINS.with(|m| m.borrow_mut().insert(id, Win {
+            id, term: {
+                let mut t = Term::new(cols, rows, cfg.scrollback);
+                t.base_palette = Box::new(build_palette_from(&theme.ansi));
+                t.theme = theme.clone();
+                t.cell_px = (cw, ch);
+                t
+            }, parser: vte::Parser::new(), pty, rend,
+            window: window.clone(), _delegate: delegate, src,
+            px: (w * scale, h * scale), scale, cell: (cw, ch), pad,
+            offset: 0, font_pt: theme.font_size, profile_source: source, zoom_offset: 0.0,
+            _overlay: overlay, badge_label, accent_bar, drawn: (0, 0), search: None, sel: None, anchor: None, rect_drag: false, scroll_acc: 0.0, scroll_acc_x: 0.0, mouse_btn: None,
+            last_mouse_cell: None, last_mouse_mode: MouseMode::Off, keeping_awake: false, last_notify: None,
+            last_draw: std::time::Instant::now(), last_input: None, draw_pending: false, sync_wait: false, blink_on: true, blink_pending: false, agent: AgentState::None, agent_unseen: false, tab_number: None,
+            autoscroll: 0, autoscroll_pending: false, drag_col: 0,
+            marked: String::new(), preedit: Vec::new(), frames: 0, shrunk: false,
+            show_retry_pending: false, show_retries: 0,
+        }));
+        unsafe { dispatch_resume(src) };
+        Some((window, view, id, w, h, scale))
+    };
+    let present = |(window, view, id, w, h, scale): (Retained<NSWindow>, Retained<TermView>, u64, f64, f64, f64)| {
+        match (mode, key.as_ref()) {
+            (Open::Tab, Some(parent)) => {
+                if parent.isMiniaturized() { parent.deminiaturize(None); }
+                parent.addTabbedWindow_ordered(&window, NSWindowOrderingMode::Above);
+            }
+            (_, Some(parent)) => {
+                // Offset from the current window so they don't stack exactly.
+                let f = parent.frame();
+                window.setFrameOrigin(NSPoint::new(f.origin.x + 26.0, f.origin.y - 26.0));
+            }
+            _ => window.center(),
         }
-        _ => window.center(),
-    }
-    window.makeKeyAndOrderFront(None);
-    window.makeFirstResponder(Some(&view));
-    with_win(id, |st| {
-        st.update_badge();
-        st.update_accent_bar();
-        st.update_agent_dot();
-        // Use the live post-tab-bar bounds and backing scale (not the pre-tab-bar `(w, h, scale)`):
-        // adding the second tab shrinks the content view by the tab bar height (~28pt).
-        let (lw, lh, lscale) = st.live_geometry().unwrap_or((w, h, scale));
-        st.refit(lw, lh, lscale);
-        st.redraw_inner(true);
-    });
-    refresh_tab_numbers(mtm);
+        window.makeKeyAndOrderFront(None);
+        window.makeFirstResponder(Some(&view));
+        with_win(id, |st| {
+            st.update_badge();
+            st.update_accent_bar();
+            st.update_agent_dot();
+            // Use the live post-tab-bar bounds and backing scale (not the pre-tab-bar `(w, h, scale)`):
+            // adding the second tab shrinks the content view by the tab bar height (~28pt).
+            let (lw, lh, lscale) = st.live_geometry().unwrap_or((w, h, scale));
+            st.refit(lw, lh, lscale);
+            st.redraw_inner(true);
+        });
+        refresh_tab_numbers(mtm);
+    };
+    open_and_present(
+        build,
+        || app.isActive(),
+        || {
+            // Activate after setup succeeds, before deminiaturize/makeKeyAndOrderFront, so key status
+            // is not restored to a previously key window and they take effect on an active app.
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+        },
+        present,
+    );
 }
 
 // ---- developer test hook: MTERM_TEST_SCRIPT="w,t,t,p,c,p,q" ----
@@ -2613,6 +2623,20 @@ fn build_dock_menu(mtm: MainThreadMarker, delegate: &AppDelegate, cfg: &crate::c
     let menu = NSMenu::new(mtm);
     for it in dock_menu_spec(&names) { menu.addItem(&dock_menu_item(mtm, delegate, &it)); }
     menu
+}
+
+/// Run fallible window setup (`build`) before checking activation state and presenting (`present`).
+/// Returns `true` iff `build` returned `Some` and `present` ran.
+fn open_and_present<T>(
+    build: impl FnOnce() -> Option<T>,
+    is_active: impl FnOnce() -> bool,
+    activate: impl FnOnce(),
+    present: impl FnOnce(T),
+) -> bool {
+    let Some(built) = build() else { return false };
+    if !is_active() { activate(); }
+    present(built);
+    true
 }
 
 /// Reference window choice. Priority: key > main > first non-minimized in `ordered` (front-to-back)
@@ -3272,6 +3296,45 @@ mod dock_menu_tests {
     }
 
     #[test]
+    fn open_and_present_skips_activation_on_build_failure() {
+        let log = std::cell::RefCell::new(Vec::<&'static str>::new());
+        let r = open_and_present(
+            || { log.borrow_mut().push("build"); None::<i32> },
+            || { log.borrow_mut().push("is_active"); false },
+            || log.borrow_mut().push("activate"),
+            |_v| log.borrow_mut().push("present"),
+        );
+        assert!(!r);
+        assert_eq!(*log.borrow(), vec!["build"]);
+    }
+
+    #[test]
+    fn open_and_present_activates_inactive_app_after_build_before_present() {
+        let log = std::cell::RefCell::new(Vec::<&'static str>::new());
+        let r = open_and_present(
+            || { log.borrow_mut().push("build"); Some(42) },
+            || { log.borrow_mut().push("is_active"); false },
+            || log.borrow_mut().push("activate"),
+            |val| { assert_eq!(val, 42); log.borrow_mut().push("present"); },
+        );
+        assert!(r);
+        assert_eq!(*log.borrow(), vec!["build", "is_active", "activate", "present"]);
+    }
+
+    #[test]
+    fn open_and_present_skips_activate_when_already_active() {
+        let log = std::cell::RefCell::new(Vec::<&'static str>::new());
+        let r = open_and_present(
+            || { log.borrow_mut().push("build"); Some(42) },
+            || { log.borrow_mut().push("is_active"); true },
+            || log.borrow_mut().push("activate"),
+            |val| { assert_eq!(val, 42); log.borrow_mut().push("present"); },
+        );
+        assert!(r);
+        assert_eq!(*log.borrow(), vec!["build", "is_active", "present"]);
+    }
+
+    #[test]
     fn pick_reference_id_priority() {
         // key wins over everything, even when absent from ordered/all
         assert_eq!(pick_reference_id(Some(9), Some(2), &[(1, false)], &[(1, false)]), Some(9));
@@ -3279,8 +3342,8 @@ mod dock_menu_tests {
         assert_eq!(pick_reference_id(Some(9), None, &[], &[]), Some(9));
         assert_eq!(pick_reference_id(None, Some(7), &[], &[]), Some(7));
         // key/main win even when their own id is miniaturized in ordered/all
-        assert_eq!(pick_reference_id(Some(9), Some(2), &[(9, true), (1, false)], &[(9, true), (1, false)]), Some(9));
-        assert_eq!(pick_reference_id(None, Some(2), &[(2, true), (1, false)], &[(2, true), (1, false)]), Some(2));
+        assert_eq!(pick_reference_id(Some(9), Some(2), &[(1, false), (9, true), (3, false)], &[(1, false), (9, true), (3, false)]), Some(9));
+        assert_eq!(pick_reference_id(None, Some(2), &[(1, false), (2, true), (3, false)], &[(1, false), (2, true), (3, false)]), Some(2));
         // main wins next, even when absent from ordered/all
         assert_eq!(pick_reference_id(None, Some(7), &[(1, false)], &[(1, false)]), Some(7));
         // frontmost non-minimized in ordered (skips minimized front window)
