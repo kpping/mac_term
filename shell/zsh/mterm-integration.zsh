@@ -40,3 +40,34 @@ _mterm_preexec() {
 autoload -Uz add-zsh-hook
 add-zsh-hook precmd _mterm_precmd
 add-zsh-hook preexec _mterm_preexec
+
+# Codepoint-level backspace: with COMBINING_CHARS on, zsh deletes a whole base+marks cluster per
+# backspace. Run only the builtin delete under `nocombiningchars` (except after ZWJ / keycap /
+# variation selectors, where cluster deletion is right). Registered in place, no key rebinding.
+_mterm_backward_delete_char() {
+  setopt localoptions
+  if [[ -n $LBUFFER && ${LBUFFER[-1]} != [$'\u200d'$'\u20e3'$'\ufe00'-$'\ufe0f'] ]]; then
+    setopt nocombiningchars
+  fi
+  zle .backward-delete-char -- "$@"
+}
+
+_mterm_vi_backward_delete_char() {
+  setopt localoptions
+  if [[ -n $LBUFFER && ${LBUFFER[-1]} != [$'\u200d'$'\u20e3'$'\ufe00'-$'\ufe0f'] ]]; then
+    setopt nocombiningchars
+  fi
+  zle .vi-backward-delete-char -- "$@"
+}
+
+_mterm_setup_backspace() {
+  emulate -L zsh
+  [[ -o zle ]] || return 0
+  [[ -z ${MTERM_NO_CODEPOINT_BACKSPACE-} ]] || return 0
+  zmodload zsh/zleparameter 2>/dev/null || return 0
+  [[ ${widgets[backward-delete-char]-} == builtin ]] && zle -N backward-delete-char _mterm_backward_delete_char
+  [[ ${widgets[vi-backward-delete-char]-} == builtin ]] && zle -N vi-backward-delete-char _mterm_vi_backward_delete_char
+  return 0
+}
+_mterm_setup_backspace
+unfunction _mterm_setup_backspace

@@ -690,3 +690,269 @@ mod tmux_tests {
         assert_eq!(term.kitty_flags(), 0);
     }
 }
+
+/// Phase 2 (RED) tests: codepoint-level Backspace through the injected zsh integration
+/// (`.workflow/spec.md` §4.2).
+#[cfg(test)]
+mod zsh_backspace_tests {
+    use super::*;
+    use crate::term::{Term, WIDE_CONT};
+    use std::time::{Duration, Instant};
+
+    struct Z { pty: Pty, term: Term, parser: vte::Parser, buf: Vec<u8>, raw: Vec<u8>, tmp: std::path::PathBuf }
+
+    impl Drop for Z { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.tmp); } }
+
+    impl Z {
+        /// Launch the real injected /bin/zsh with a temp HOME whose .zshrc is `PS1='> '` + `setopt COMBINING_CHARS` + `extra_rc`.
+        fn start(tag: &str, extra_rc: &str) -> Z {
+            use crate::integration::plan_for;
+            let tmp = std::env::temp_dir().join(format!("mterm-test-{}-bs-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(&tmp).unwrap();
+            std::fs::write(tmp.join(".zshrc"), format!("PS1='> '\nsetopt COMBINING_CHARS\n{extra_rc}\n")).unwrap();
+            let plan = plan_for("/bin/zsh", &tmp.join("cache"));
+            assert!(plan.integration.is_some(), "zsh integration not applied (is MTERM_NO_INTEGRATION set in your environment?)");
+            let mut env = plan.env.clone();
+            env.push(("HOME".into(), tmp.to_string_lossy().into_owned()));
+            env.push(("LANG".into(), "en_US.UTF-8".into()));
+            env.push(("LC_ALL".into(), "en_US.UTF-8".into()));
+            // Do not inherit the developer's settings: the user's rc chain is only our temp HOME, and the
+            // opt-out is explicitly off unless a test's .zshrc turns it on.
+            env.push(("MTERM_ORIG_ZDOTDIR".into(), tmp.to_string_lossy().into_owned()));
+            env.push(("MTERM_NO_CODEPOINT_BACKSPACE".into(), String::new()));
+            let pty = Pty::spawn_with(&plan.program, &plan.argv, &env, None, 80, 24, 0, 0).unwrap();
+            let mut z = Z { pty, term: Term::new(80, 24, 1000), parser: vte::Parser::new(), buf: vec![0u8; 8192], raw: Vec::new(), tmp };
+            z.wait("the initial prompt", 10, |z| z.term.integrated && z.term.at_prompt && z.row(z.term.cur_row) == ">");
+            z
+        }
+
+        fn pump(&mut self, ms: u64) {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                while let Ok(n) = self.pty.read(&mut self.buf) {
+                    if n == 0 { break; }
+                    self.raw.extend_from_slice(&self.buf[..n]);
+                    self.parser.advance(&mut self.term, &self.buf[..n]);
+                }
+                if !self.term.reply.is_empty() { let r = std::mem::take(&mut self.term.reply); let _ = self.pty.write_all(&r); }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// Row text with combining marks, no trailing blanks.
+        fn row(&self, r: usize) -> String {
+            self.term.grid[r].cells.iter().filter(|c| c.attrs & WIDE_CONT == 0).map(|c| {
+                let mut s = c.ch.to_string();
+                s.extend(self.term.cluster(c.ext));
+                s
+            }).collect::<String>().trim_end().to_string()
+        }
+
+        fn all(&self) -> String {
+            let t = &self.term;
+            let first = t.scrolled_total - t.scrollback.len() as u64;
+            t.text_range((first, 0), (t.scrolled_total + t.rows as u64 - 1, t.cols - 1))
+        }
+
+        fn has_line(&self, want: &str) -> bool { self.all().lines().any(|l| l.trim() == want) }
+        fn count_line(&self, want: &str) -> usize { self.all().lines().filter(|l| l.trim() == want).count() }
+
+        fn wait(&mut self, what: &str, secs: u64, cond: impl Fn(&Z) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(secs);
+            loop {
+                self.pump(20);
+                if cond(self) { return; }
+                assert!(Instant::now() < deadline, "timeout waiting for {what}; cursor ({},{}); row {:?}\nscreen:\n{}",
+                    self.term.cur_row, self.term.cur_col, self.row(self.term.cur_row), self.all());
+            }
+        }
+
+        fn send(&mut self, b: &[u8]) { self.pty.write_all(b).unwrap(); }
+
+        /// Wait until the prompt row (the cursor's row) shows exactly `text` and the cursor is at `col`.
+        fn expect_row(&mut self, text: &str, col: usize) {
+            let t = text.to_string();
+            self.wait(&format!("prompt row {text:?} with cursor at col {col}"), 5, move |z| z.row(z.term.cur_row) == t && z.term.cur_col == col);
+        }
+
+        /// Send `\r` and wait until `out` is an output line and the shell is at a prompt again.
+        fn enter_expect(&mut self, out: &str) {
+            self.send(b"\r");
+            self.wait(&format!("output line {out:?}"), 8, |z| z.has_line(out) && z.term.at_prompt);
+        }
+
+        /// Run a command line and wait for its marker output line.
+        fn run(&mut self, cmd: &str, marker: &str) {
+            self.send(format!("{cmd}\r").as_bytes());
+            self.wait(&format!("marker {marker:?}"), 8, |z| z.has_line(marker) && z.term.at_prompt);
+        }
+
+        fn cell(&self, col: usize) -> crate::term::Cell { self.term.grid[self.term.cur_row].cells[col] }
+
+        /// Type `text`, then press Backspace once per entry of `steps`, checking the row text and cursor column after each.
+        fn bs_sequence(&mut self, text: &str, typed_col: usize, steps: &[(&str, usize)]) {
+            self.send(text.as_bytes());
+            let typed = format!("> {text}");
+            self.expect_row(&typed, typed_col);
+            for (row, col) in steps {
+                self.send(b"\x7f");
+                self.expect_row(row.trim_end(), *col);
+            }
+        }
+    }
+
+    #[test]
+    fn injected_zsh_backspace_deletes_combining_mark_only() {
+        let mut z = Z::start("cluster", "");
+
+        // ใช่ -> ใช -> ใ -> (empty)
+        z.send("ใช่".as_bytes());
+        z.expect_row("> ใช่", 4);
+        assert_eq!(z.cell(2).ch, 'ใ');
+        assert_eq!(z.cell(3).ch, 'ช');
+        assert_eq!(z.term.cluster(z.cell(3).ext), &['่']);
+        z.send(b"\x7f");
+        z.expect_row("> ใช", 4);
+        assert_eq!(z.cell(3).ch, 'ช');
+        assert_eq!(z.cell(3).ext, 0, "the tone mark is gone, the consonant stays");
+        z.send(b"\x7f");
+        z.expect_row("> ใ", 3);
+        assert_eq!(z.cell(3).ch, ' ');
+        z.send(b"\x7f");
+        z.expect_row(">", 2);
+
+        // ที่ -> ที -> ท -> (empty)
+        z.bs_sequence("ที่", 3, &[("> ที", 3), ("> ท", 3), (">", 2)]);
+        // น้ำ -> น้ -> น -> (empty)
+        z.bs_sequence("น้ำ", 4, &[("> น้", 3), ("> น", 3), (">", 2)]);
+
+        // Emoji VS16 fallback: the whole cluster goes in one Backspace.
+        z.send("echo X\u{2764}\u{FE0F}".as_bytes());
+        z.wait("echo X❤️ typed", 5, |z| z.row(z.term.cur_row).starts_with("> echo X\u{2764}"));
+        z.send(b"\x7f");
+        // zsh counts ❤️ as 1 column but mTerm widens it, so only the row text is checked, not the cursor column.
+        z.wait("> echo X", 5, |z| z.row(z.term.cur_row) == "> echo X");
+        assert!(!z.row(z.term.cur_row).contains('\u{2764}'), "no stranded ❤ cell: {:?}", z.row(z.term.cur_row));
+        z.enter_expect("X");
+
+        z.run("[[ -o combiningchars ]] && echo CC_ON", "CC_ON");
+    }
+
+    #[test]
+    fn injected_zsh_backspace_midline_isearch_and_vi_mode() {
+        // ---- emacs mode: mid-line edit and Ctrl-R
+        let mut z = Z::start("midline", "");
+        z.send("echo ใช่ก".as_bytes());
+        z.expect_row("> echo ใช่ก", 10);
+        z.send(b"\x1b[D");
+        z.expect_row("> echo ใช่ก", 9);
+        z.send(b"\x7f");
+        z.expect_row("> echo ใชก", 9);
+        z.send("้".as_bytes());
+        z.expect_row("> echo ใช้ก", 9);
+        z.enter_expect("ใช้ก");
+
+        z.run("echo ISEARCH_OK", "ISEARCH_OK");
+        assert_eq!(z.count_line("ISEARCH_OK"), 1);
+        z.send(b"\x12");
+        z.send(b"ISEARCH_X");
+        z.wait("failing isearch", 5, |z| z.all().contains("failing bck-i-search: ISEARCH_X"));
+        z.send(b"\x7f");
+        z.wait("isearch prompt after Backspace", 5, |z| {
+            let s = z.all();
+            s.contains("bck-i-search: ISEARCH_") && !s.contains("failing") && !s.contains("ISEARCH_X")
+        });
+        z.send(b"\r");
+        z.wait("ISEARCH_OK twice", 8, |z| z.count_line("ISEARCH_OK") == 2 && z.term.at_prompt);
+        drop(z);
+
+        // ---- a copied keymap (`bindkey -A`) keeps working: the thingy identity is untouched
+        let mut z = Z::start("keymap", "bindkey -N mymap emacs\nbindkey -A mymap main");
+        z.send("echo ใช่".as_bytes());
+        z.expect_row("> echo ใช่", 9);
+        z.send(b"\x7f");
+        z.expect_row("> echo ใช", 9);
+        z.enter_expect("ใช");
+        drop(z);
+
+        // ---- vi mode
+        let mut z = Z::start("vi", "bindkey -v\nKEYTIMEOUT=1");
+        // viins: one codepoint
+        z.send("echo ใช่".as_bytes());
+        z.expect_row("> echo ใช่", 9);
+        z.send(b"\x7f");
+        z.expect_row("> echo ใช", 9);
+        z.enter_expect("ใช");
+
+        // vicmd: ^? is not a delete
+        z.send("echo ใช่".as_bytes());
+        z.expect_row("> echo ใช่", 9);
+        z.send(b"\x1b");
+        z.pump(250);
+        z.send(b"\x7f");
+        z.pump(300);
+        assert_eq!(z.row(z.term.cur_row), "> echo ใช่", "vicmd Backspace must not delete");
+        z.enter_expect("ใช่");
+
+        // viins insert-start boundary
+        z.send("echo ใช่".as_bytes());
+        z.expect_row("> echo ใช่", 9);
+        z.send(b"\x1b");
+        z.pump(250);
+        z.send(b"a");
+        z.pump(100);
+        z.send("ที่".as_bytes());
+        z.wait("ที่ typed", 5, |z| z.row(z.term.cur_row) == "> echo ใช่ที่");
+        z.send(b"\x7f");
+        z.wait("> echo ใช่ที", 5, |z| z.row(z.term.cur_row) == "> echo ใช่ที");
+        z.send(b"\x7f");
+        z.wait("> echo ใช่ท", 5, |z| z.row(z.term.cur_row) == "> echo ใช่ท");
+        z.send(b"\x7f");
+        z.wait("> echo ใช่", 5, |z| z.row(z.term.cur_row) == "> echo ใช่");
+        z.send(b"\x7f");
+        z.pump(400);
+        assert_eq!(z.row(z.term.cur_row), "> echo ใช่", "insert-start stops Backspace");
+        z.send(b"\r");
+        z.wait("second ใช่ output line", 8, |z| z.count_line("ใช่") == 2 && z.term.at_prompt);
+    }
+
+    #[test]
+    fn injected_zsh_backspace_wrappers_and_opt_out() {
+        // ---- post-integration wrapper that calls `zle -R` (zsh-autosuggestions style)
+        let mut z = Z::start("wrapper", "");
+        z.run("zle -A backward-delete-char _t_orig; _t_wrap() { _mt_hit=1; zle _t_orig -- \"$@\"; zle -R; }; zle -N backward-delete-char _t_wrap; echo WRAP_DEFINED", "WRAP_DEFINED");
+        z.raw.clear();
+        z.send("echo ที่ก".as_bytes());
+        z.expect_row("> echo ที่ก", 9);
+        z.send(b"\x7f");
+        z.expect_row("> echo ที่", 8);
+        z.send(b"\x7f");
+        z.expect_row("> echo ที", 8);
+        z.pump(200);
+        let raw = String::from_utf8_lossy(&z.raw).into_owned();
+        assert!(!raw.contains("<0e"), "hex markup leaked into the output: {raw:?}");
+        z.send(" HIT=$_mt_hit".as_bytes());
+        z.enter_expect("ที HIT=1");
+        drop(z);
+
+        // ---- a user's own wrapper is left alone
+        let mut z = Z::start("userwrap", "_user_bdc() { _user_hit=1; zle .backward-delete-char -- \"$@\"; }\nzle -N backward-delete-char _user_bdc");
+        z.run("zmodload zsh/zleparameter; echo \"W=$widgets[backward-delete-char]\"", "W=user:_user_bdc");
+        drop(z);
+
+        // ---- a custom keybinding is untouched
+        let mut z = Z::start("custombind", "my_widget() { :; }\nzle -N my-widget my_widget\nbindkey '^?' my-widget");
+        z.run("bindkey '^?'", "\"^?\" my-widget");
+        drop(z);
+
+        // ---- opt-out
+        let mut z = Z::start("optout", "MTERM_NO_CODEPOINT_BACKSPACE=1");
+        z.run("zmodload zsh/zleparameter; echo \"W=$widgets[backward-delete-char]\"", "W=builtin");
+        z.send("echo ใช่".as_bytes());
+        z.expect_row("> echo ใช่", 9);
+        z.send(b"\x7f");
+        z.expect_row("> echo ใ", 8);
+        z.enter_expect("ใ");
+    }
+}

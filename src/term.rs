@@ -2619,6 +2619,48 @@ mod tests {
         assert_eq!(h.len(), 1);
         assert_eq!(h[0].1, 12);
     }
+
+    #[test]
+    fn combining_mark_redraw_after_codepoint_backspace() {
+        let all = |t: &Term| t.text_range((t.scrolled_total, 0), (t.scrolled_total, t.cols - 1));
+        // ใช่ + backspace: zsh redraws "ช" over the cluster.
+        let mut t = Term::new(20, 4, 100);
+        feed(&mut t, "ใช่\x08ช");
+        assert_eq!(t.grid[0].cells[0].ch, 'ใ');
+        assert_eq!(t.grid[0].cells[1].ch, 'ช');
+        assert_eq!(t.grid[0].cells[1].ext, 0);
+        assert_eq!(t.cur_col, 2);
+        assert_eq!(all(&t).trim_end(), "ใช");
+
+        // ที่ + backspace x3
+        let mut t = Term::new(20, 4, 100);
+        feed(&mut t, "ที่\x08ที");
+        assert_eq!(t.grid[0].cells[0].ch, 'ท');
+        assert_eq!(t.cluster(t.grid[0].cells[0].ext), &['ี']);
+        assert_eq!(t.cur_col, 1);
+        assert_eq!(all(&t).trim_end(), "ที");
+        feed(&mut t, "\x08ท");
+        assert_eq!(t.grid[0].cells[0].ext, 0);
+        assert_eq!(t.cur_col, 1);
+        assert_eq!(all(&t).trim_end(), "ท");
+        feed(&mut t, "\x08 \x08");
+        assert_eq!(t.grid[0].cells[0].ch, ' ');
+        assert_eq!(t.cur_col, 0);
+
+        // น้ำ + backspace x2
+        let mut t = Term::new(20, 4, 100);
+        feed(&mut t, "น้ำ\x08\x08น้ \x08");
+        assert_eq!(t.grid[0].cells[0].ch, 'น');
+        assert_eq!(t.cluster(t.grid[0].cells[0].ext), &['้']);
+        assert_eq!(t.grid[0].cells[1].ch, ' ');
+        assert_eq!(t.cur_col, 1);
+        assert_eq!(all(&t).trim_end(), "น้");
+        feed(&mut t, "\x08น");
+        assert_eq!(t.grid[0].cells[0].ch, 'น');
+        assert_eq!(t.grid[0].cells[0].ext, 0);
+        assert_eq!(t.cur_col, 1);
+        assert_eq!(all(&t).trim_end(), "น");
+    }
 }
 
 

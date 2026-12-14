@@ -339,16 +339,17 @@ impl Gpu {
         let row_hits = &vp.hits[lo..lo + vp.hits[lo..].iter().take_while(|h| h.0 == id).count()];
         let bar_start = term.cols.saturating_sub(vp.bar.len());
         let selected = |c: usize| vp.sel.is_some_and(|(s, e)| if vp.sel_rect { id >= s.0 && id <= e.0 && c >= s.1 && c <= e.1 } else { (id, c) >= s && (id, c) <= e });
-        let cell_at = |col: usize| -> (Cell, bool) {
+        let cursor_resting = (vp.offset == 0 && term.cursor_visible && vp.preedit.is_empty() && vp.bar.is_empty() && row == term.cur_row).then_some(term.cur_col);
+        let cell_at = |col: usize| -> (Cell, u8) {
             let in_bar = row == 0 && !vp.bar.is_empty() && col >= bar_start;
-            if in_bar { return (vp.bar[col - bar_start], true); }
+            if in_bar { return (vp.bar[col - bar_start], 2); }
             if overlay && col >= term.cur_col && col - term.cur_col < vp.preedit.len() {
-                return (vp.preedit[col - term.cur_col], false);
+                return (vp.preedit[col - term.cur_col], 1);
             }
-            (src.get(col).copied().unwrap_or(Cell::BLANK), false)
+            (src.get(col).copied().unwrap_or(Cell::BLANK), 0)
         };
-        let hit_kind = |col: usize, in_bar: bool| -> Option<bool> {
-            row_hits.iter().position(|h| !in_bar && col >= h.1 && col <= h.2)
+        let hit_kind = |col: usize, src_tag: u8| -> Option<bool> {
+            row_hits.iter().position(|h| src_tag != 2 && col >= h.1 && col <= h.2)
                 .map(|k| vp.cur_hit == Some(lo + k))
         };
         let mut skip = false;
@@ -360,7 +361,7 @@ impl Gpu {
                 r.shadow[row * term.cols + c] = Inst { pos: c as u32 | (row as u32) << 16, ..Inst::default() };
                 continue;
             }
-            let (mut cell, in_bar) = cell_at(c);
+            let (mut cell, cell_src) = cell_at(c);
             // iTerm "bright bold": bold ANSI 0-7 -> 8-15, bold default text -> white.
             let bold = cell.attrs & BOLD != 0;
             let mut fg = match cell.fg.0 >> 24 {
@@ -377,7 +378,7 @@ impl Gpu {
                     Some(cc) => { fg = colors.cursor_text.unwrap_or(bg); bg = cc; }
                 }
             }
-            let my_hit = hit_kind(c, in_bar);
+            let my_hit = hit_kind(c, cell_src);
             if let Some(is_cur) = my_hit {
                 bg = if is_cur { MATCH_CUR_BG } else { MATCH_BG };
                 fg = MATCH_FG;
@@ -391,13 +392,15 @@ impl Gpu {
             // Thai/Lao SARA AM (ำ / ຳ) overhangs the preceding consonant: rasterize consonant +
             // marks + ำ as one span-2 glyph so the ring is never clipped while keeping the grid
             // text intact for erase, copy and search.
-            if span == 1 && c + 1 < term.cols && cell.attrs & CONCEAL == 0 && !is_cursor && cursor != Some(c + 1) {
-                let (next, next_in_bar) = cell_at(c + 1);
+            if span == 1 && c + 1 < term.cols && cell.attrs & CONCEAL == 0 && !is_cursor && cursor != Some(c + 1)
+                && cursor_resting != Some(c) && cursor_resting != Some(c + 1)
+            {
+                let (next, next_src) = cell_at(c + 1);
                 if is_sara_am_pair(cell.ch, next.ch)
-                    && next_in_bar == in_bar
+                    && next_src == cell_src
                     && next.attrs == cell.attrs && next.fg == cell.fg && next.bg == cell.bg
                     && selected(c) == selected(c + 1)
-                    && hit_kind(c + 1, next_in_bar) == my_hit
+                    && hit_kind(c + 1, next_src) == my_hit
                 {
                     let c_ext = term.cluster(cell.ext);
                     let n_ext = term.cluster(next.ext);
@@ -415,8 +418,9 @@ impl Gpu {
             // next cell is an untouched blank, let the icon use both, like iTerm2 and kitty.
             let u = cell.ch as u32;
             if span == 1 && ((0xE000..=0xF8FF).contains(&u) && !(0xE0A0..=0xE0D7).contains(&u) || u >= 0xF0000)
-                && cell.ext == 0 && !in_bar && !overlay && !is_cursor && !selected(c) && c + 1 < term.cols
+                && cell.ext == 0 && cell_src != 2 && !overlay && !is_cursor && !selected(c) && c + 1 < term.cols
                 && !row_hits.iter().any(|h| c + 1 >= h.1 && c <= h.2) && cursor != Some(c + 1)
+                && cursor_resting != Some(c) && cursor_resting != Some(c + 1)
             {
                 let n = src.get(c + 1).copied().unwrap_or(Cell::BLANK);
                 if n.ch == ' ' && n.ext == 0 && n.bg == cell.bg && n.attrs & (WIDE | WIDE_CONT | INVERSE | UNDERLINE | STRIKE) == 0
@@ -656,6 +660,144 @@ mod geometry_tests {
         let sel_vp = ViewParams { sel: Some(((0, 0), (0, 0))), ..base_vp };
         gpu.build_row(&mut r, si, &term, &colors, 0, None, &sel_vp);
         assert_eq!((span_at(&r, 0), span_at(&r, 1)), (1, 1), "partial selection splits pair back to span 1");
+    }
+
+    #[test]
+    fn sara_am_blink_stable_cursor_guard() {
+        let Some(mut gpu) = Gpu::new() else {
+            eprintln!("skipping sara_am_blink_stable_cursor_guard: no Metal device");
+            return;
+        };
+        let si = gpu.set_index(2.0, 13.0);
+        let mut term = Term::new(20, 2, 10);
+        let mut p = vte::Parser::new();
+        p.advance(&mut term, "น้ำชำ".as_bytes());
+        let mut r = Renderer::new(CAMetalLayer::new(), &gpu);
+        r.shadow = vec![Inst::default(); term.cols * term.rows];
+        r.cols = term.cols;
+        let colors = FrameColors::from_term(&term);
+        let base_vp = ViewParams {
+            offset: 0, sel: None, sel_rect: false, preedit: &[], hits: &[], cur_hit: None,
+            bar: &[], font_pt: 13.0, cursor_shape: crate::config::CursorShape::Block, cursor_on: false,
+        };
+        let span_at = |r: &Renderer, c: usize| r.shadow[c].sg & 0xff;
+
+        // Blink-off frame (cursor = None) with the logical cursor resting on either cell of ชำ.
+        term.cursor_visible = true;
+        term.cur_row = 0;
+        for col in [2usize, 3] {
+            term.cur_col = col;
+            gpu.build_row(&mut r, si, &term, &colors, 0, None, &base_vp);
+            assert_eq!((span_at(&r, 2), span_at(&r, 3)), (1, 1), "cursor resting on col {col}: pair stays split when blink is off");
+            assert_eq!((span_at(&r, 0), span_at(&r, 1)), (2, 0), "unrelated pair still merges");
+        }
+
+        // With Find bar or IME preedit up, show_cursor is false so cursor_resting must not split pairs.
+        term.cur_col = 3;
+        let bar = [Cell { ch: 'x', ext: 0, ..term.grid[0].cells[0] }];
+        let bar_vp = ViewParams { bar: &bar, ..base_vp };
+        gpu.build_row(&mut r, si, &term, &colors, 0, None, &bar_vp);
+        assert_eq!((span_at(&r, 2), span_at(&r, 3)), (2, 0), "Find bar open: pair merges even at cur_col");
+
+        term.cur_col = 6;
+        let base_cell = term.grid[0].cells[0];
+        let pre = [Cell { ch: 'ก', ext: 0, ..base_cell }, Cell { ch: 'ำ', ext: 0, ..base_cell }];
+        let pre_vp = ViewParams { preedit: &pre, ..base_vp };
+        gpu.build_row(&mut r, si, &term, &colors, 0, None, &pre_vp);
+        assert_eq!((span_at(&r, 6), span_at(&r, 7)), (2, 0), "IME preedit pair over blank cells starting at cur_col merges");
+        assert_eq!(r.shadow[6].sg >> 8 & 1, 1, "merged IME preedit glyph is drawn at col 6");
+
+        // Nerd Font / PUA icon widening uses the same cursor_resting guard (no blink flicker).
+        let mut pua_term = Term::new(20, 2, 0);
+        let mut pua_p = vte::Parser::new();
+        pua_p.advance(&mut pua_term, "\u{E000} ".as_bytes());
+        let pua_colors = FrameColors::from_term(&pua_term);
+        pua_term.cursor_visible = true;
+        pua_term.cur_row = 0;
+        for col in [0usize, 1] {
+            pua_term.cur_col = col;
+            gpu.build_row(&mut r, si, &pua_term, &pua_colors, 0, None, &base_vp);
+            assert_eq!((span_at(&r, 0), span_at(&r, 1)), (1, 1), "PUA icon stays span 1 when cursor rests on col {col}");
+        }
+        pua_term.cursor_visible = false;
+        pua_term.cur_col = 0;
+        gpu.build_row(&mut r, si, &pua_term, &pua_colors, 0, None, &base_vp);
+        assert_eq!((span_at(&r, 0), span_at(&r, 1)), (2, 0), "PUA icon widens to span 2 when cursor is hidden");
+
+        // Positive control: with the cursor hidden the same pair merges.
+        term.cursor_visible = false;
+        term.cur_col = 3;
+        gpu.build_row(&mut r, si, &term, &colors, 0, None, &base_vp);
+        assert_eq!((span_at(&r, 2), span_at(&r, 3)), (2, 0), "hidden cursor: pair merges");
+
+        // Positive control: scrolled back (vp.offset > 0) with cursor visible still merges.
+        p.advance(&mut term, "\r\n\r\n".as_bytes());
+        assert_eq!(term.scrollback.len(), 1);
+        term.cursor_visible = true;
+        term.cur_row = 0;
+        term.cur_col = 3;
+        let scrolled_vp = ViewParams { offset: 1, ..base_vp };
+        gpu.build_row(&mut r, si, &term, &colors, 0, None, &scrolled_vp);
+        assert_eq!((span_at(&r, 2), span_at(&r, 3)), (2, 0), "scrolled back: pair merges");
+    }
+
+    #[test]
+    fn sara_am_does_not_merge_grid_consonant_with_preedit() {
+        let Some(mut gpu) = Gpu::new() else {
+            eprintln!("skipping sara_am_does_not_merge_grid_consonant_with_preedit: no Metal device");
+            return;
+        };
+        let si = gpu.set_index(2.0, 13.0);
+        let base_vp = ViewParams {
+            offset: 0, sel: None, sel_rect: false, preedit: &[], hits: &[], cur_hit: None,
+            bar: &[], font_pt: 13.0, cursor_shape: crate::config::CursorShape::Block, cursor_on: false,
+        };
+        let span_at = |r: &Renderer, c: usize| r.shadow[c].sg & 0xff;
+        let mut term = Term::new(20, 2, 0);
+        let mut p = vte::Parser::new();
+        p.advance(&mut term, "ช".as_bytes());
+        term.cursor_visible = false;
+        term.cur_row = 0;
+        term.cur_col = 1;
+        let base = term.grid[0].cells[0];
+        let pre = [Cell { ch: 'ำ', ext: 0, ..base }];
+        let vp = ViewParams { preedit: &pre, ..base_vp };
+        let mut r = Renderer::new(CAMetalLayer::new(), &gpu);
+        r.shadow = vec![Inst::default(); term.cols * term.rows];
+        r.cols = term.cols;
+        let colors = FrameColors::from_term(&term);
+        gpu.build_row(&mut r, si, &term, &colors, 0, None, &vp);
+        assert_eq!((span_at(&r, 0), span_at(&r, 1)), (1, 1), "grid consonant does not merge with preedit ำ");
+        assert_eq!(r.shadow[1].sg >> 8 & 1, 1, "the preedit ำ is still drawn in col 1");
+    }
+
+    #[test]
+    fn sara_am_does_not_merge_grid_consonant_with_search_bar() {
+        let Some(mut gpu) = Gpu::new() else {
+            eprintln!("skipping sara_am_does_not_merge_grid_consonant_with_search_bar: no Metal device");
+            return;
+        };
+        let si = gpu.set_index(2.0, 13.0);
+        let mut term = Term::new(20, 2, 0);
+        let mut p = vte::Parser::new();
+        p.advance(&mut term, format!("{}ช", " ".repeat(18)).as_bytes());
+        term.cursor_visible = false;
+        term.cur_row = 1;
+        term.cur_col = 0;
+        let base = term.grid[0].cells[18];
+        let bar = [Cell { ch: 'ำ', ext: 0, ..base }];
+        let vp = ViewParams {
+            offset: 0, sel: None, sel_rect: false, preedit: &[], hits: &[], cur_hit: None,
+            bar: &bar, font_pt: 13.0, cursor_shape: crate::config::CursorShape::Block, cursor_on: false,
+        };
+        let mut r = Renderer::new(CAMetalLayer::new(), &gpu);
+        r.shadow = vec![Inst::default(); term.cols * term.rows];
+        r.cols = term.cols;
+        let colors = FrameColors::from_term(&term);
+        gpu.build_row(&mut r, si, &term, &colors, 0, None, &vp);
+        let span_at = |r: &Renderer, c: usize| r.shadow[c].sg & 0xff;
+        assert_eq!((span_at(&r, 18), span_at(&r, 19)), (1, 1), "grid consonant does not merge with search-bar ำ");
+        assert_eq!(r.shadow[19].sg >> 8 & 1, 1, "the search-bar ำ is still drawn in col 19");
     }
 }
 
