@@ -111,6 +111,8 @@ struct Win {
     /// Claude Code state read from the window title, and whether it finished while unseen.
     agent: AgentState,
     agent_unseen: bool,
+    /// User-pinned window/tab title (Set Title…); overrides OSC 0/2 titles until reset.
+    custom_title: Option<String>,
     /// 1-based position of this tab in its tab group (the Cmd+N shortcut), up to 9.
     tab_number: Option<usize>,
     /// Lines per tick while dragging past the top (+) or bottom (-) edge; 0 = off.
@@ -467,6 +469,15 @@ impl Win {
         unsafe { dispatch_after_f(dispatch_time(0, wait), &_dispatch_main_q, self.id as *mut c_void, on_deferred_draw); }
     }
 
+    /// Show the custom title if set, else the OSC title, on the window and its tab; the agent
+    /// state always comes from the OSC title.
+    fn apply_title(&mut self) {
+        let (title, tab, state) = resolve_window_title(self.custom_title.as_deref(), self.term.title.as_deref());
+        self.window.setTitle(&NSString::from_str(&title));
+        self.window.tab().setTitle(Some(&NSString::from_str(&tab)));
+        self.set_agent(state);
+    }
+
     /// Record Claude Code's state and show it as a colored dot on the tab: orange while it works,
     /// green once it finished in a tab you weren't looking at (cleared when you switch to it).
     fn set_agent(&mut self, state: AgentState) {
@@ -730,24 +741,7 @@ impl Win {
         let was_awake = self.keeping_awake;
         if self.term.title_dirty {
             self.term.title_dirty = false;
-            match self.term.title.clone() {
-                Some(t) => {
-                    // Claude Code puts its state in the title as a leading glyph (a spinner while it
-                    // works, a star when idle). Show that as a dot on the tab instead of letting the
-                    // glyph flicker in the title text.
-                    let (state, text) = split_agent_title(&t);
-                    self.window.setTitle(&NSString::from_str(&text));
-                    // Tabs truncate from the end, so keep them short and informative.
-                    self.window.tab().setTitle(Some(&NSString::from_str(&short_tab_title(&text))));
-                    self.set_agent(state);
-                }
-                // The title was reset (RIS, or a restored empty title): back to the default.
-                None => {
-                    self.window.setTitle(ns_string!("mTerm"));
-                    self.window.tab().setTitle(Some(ns_string!("mTerm")));
-                    self.set_agent(AgentState::None);
-                }
-            }
+            self.apply_title();
         }
         // OSC 9;4 progress changed (or was cleared by a prompt mark, RIS, leaving the alt screen).
         if std::mem::take(&mut self.term.progress_dirty) {
@@ -1476,6 +1470,37 @@ define_class!(
             });
         }
 
+        /// Window > Set Title…: ask for a title that overrides OSC 0/2 until reset.
+        #[unsafe(method(setWindowTitle:))]
+        fn set_window_title(&self, _sender: Option<&AnyObject>) {
+            let mtm = self.mtm();
+            prompt_custom_title(
+                || self.with(|st| st.custom_title.clone()).flatten().unwrap_or_default(),
+                |prefill| {
+                    let alert = NSAlert::new(mtm);
+                    alert.setMessageText(ns_string!("Set Window Title"));
+                    alert.setInformativeText(ns_string!("The title stays until you reset it."));
+                    alert.addButtonWithTitle(ns_string!("OK"));
+                    alert.addButtonWithTitle(ns_string!("Cancel"));
+                    let field = NSTextField::initWithFrame(
+                        mtm.alloc(), NSRect::new(NSPoint::ZERO, NSSize::new(260.0, 24.0)));
+                    field.setStringValue(&NSString::from_str(prefill));
+                    field.setPlaceholderString(Some(ns_string!("Automatic (leave empty to reset)")));
+                    alert.setAccessoryView(Some(&field));
+                    alert.layout();
+                    alert.window().setInitialFirstResponder(Some(&field));
+                    (alert.runModal() == NSAlertFirstButtonReturn).then(|| field.stringValue().to_string())
+                },
+                |t| self.with(|st| { st.custom_title = t; st.apply_title(); }).is_some(),
+            );
+        }
+
+        /// Window > Reset Title: back to automatic OSC titles.
+        #[unsafe(method(resetWindowTitle:))]
+        fn reset_window_title(&self, _sender: Option<&AnyObject>) {
+            self.with(|st| { st.custom_title = None; st.apply_title(); });
+        }
+
         #[unsafe(method(clearBuffer:))]
         fn clear_buffer(&self, _sender: Option<&AnyObject>) { self.with(|st| st.clear_buffer()); }
 
@@ -1598,6 +1623,9 @@ define_class!(
         /// every other action is left alone and stays enabled.
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> objc2::runtime::Bool {
+            if item.action() == Some(sel!(resetWindowTitle:)) {
+                return self.with(|st| st.custom_title.is_some()).unwrap_or(false).into();
+            }
             if item.action() != Some(sel!(switchProfile:)) { return true.into(); }
             let Some((source, name)) = self.with(|st| (st.profile_source, st.term.theme.profile_name.clone())) else { return true.into() };
             let cfg = crate::config::get();
@@ -1915,6 +1943,38 @@ define_class!(
             }
         }
 
+        /// mTerm > Install Zsh Integration…: confirm, then append the source snippet to `.zshrc`.
+        #[unsafe(method(installZshIntegration:))]
+        fn install_zsh_integration(&self, _sender: Option<&AnyObject>) {
+            let mtm = self.mtm();
+            let root = crate::integration::default_integration_root();
+            let inform = |msg: &str, info: &str| {
+                let alert = NSAlert::new(mtm);
+                alert.setMessageText(&NSString::from_str(msg));
+                alert.setInformativeText(&NSString::from_str(info));
+                alert.runModal();
+            };
+            let Some(zshrc) = crate::integration::resolve_user_zshrc(&root) else {
+                inform("Can\u{2019}t install zsh integration", "The HOME environment variable is not available.");
+                return;
+            };
+            let alert = NSAlert::new(mtm);
+            alert.setMessageText(ns_string!("Install zsh integration?"));
+            alert.setInformativeText(&NSString::from_str(&format!(
+                "This adds a line to {} that loads mTerm\u{2019}s integration script. The script runs in every interactive zsh session.",
+                zshrc.display())));
+            alert.addButtonWithTitle(ns_string!("Install"));
+            alert.addButtonWithTitle(ns_string!("Cancel"));
+            if alert.runModal() != NSAlertFirstButtonReturn { return; }
+            match crate::integration::install_zsh_integration(&root, &zshrc) {
+                Ok(crate::integration::ZshInstallOutcome::Installed(p)) =>
+                    inform("Zsh integration installed", &format!("Added to {}. Open a new tab to use it.", p.display())),
+                Ok(crate::integration::ZshInstallOutcome::AlreadyInstalled(p)) =>
+                    inform("Already installed", &format!("{} already loads the integration script.", p.display())),
+                Err(e) => inform("Installation failed", &e.to_string()),
+            }
+        }
+
         /// Cmd+1..9: the menu item's tag is the tab number.
         #[unsafe(method(selectTab:))]
         fn select_tab(&self, sender: &NSMenuItem) {
@@ -2147,6 +2207,175 @@ fn pixel_size(cols: usize, rows: usize, cell: (usize, usize)) -> (u16, u16) {
     (sat(cols * cell.0), sat(rows * cell.1))
 }
 
+/// Who receives a menu item's action.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuTarget { Delegate, ContentView, ResponderChain }
+
+/// Pure description of a menu entry (testable without AppKit).
+#[allow(dead_code)]
+#[derive(Debug, PartialEq, Eq)]
+enum MenuEntry { Item { title: String, action: Sel, key: String, target: MenuTarget, tag: isize }, Separator }
+
+fn spec_item(title: &str, action: Sel, key: &str, target: MenuTarget) -> MenuEntry {
+    MenuEntry::Item { title: title.to_string(), action, key: key.to_string(), target, tag: 0 }
+}
+
+/// Items of the mTerm menu.
+fn mterm_menu_spec() -> Vec<MenuEntry> {
+    vec![
+        spec_item("About mTerm", sel!(orderFrontStandardAboutPanel:), "", MenuTarget::ResponderChain),
+        spec_item("Open Config File\u{2026}", sel!(openConfig:), ",", MenuTarget::Delegate),
+        spec_item("Install Zsh Integration\u{2026}", sel!(installZshIntegration:), "", MenuTarget::Delegate),
+        spec_item("Quit mTerm", sel!(terminate:), "q", MenuTarget::ResponderChain),
+    ]
+}
+
+/// Items of the Window menu (before AppKit's own additions).
+fn window_menu_spec() -> Vec<MenuEntry> {
+    let mut v = vec![
+        spec_item("Minimize", sel!(performMiniaturize:), "m", MenuTarget::ResponderChain),
+        spec_item("Zoom", sel!(performZoom:), "", MenuTarget::ResponderChain),
+        MenuEntry::Separator,
+        spec_item("Set Title\u{2026}", sel!(setWindowTitle:), "I", MenuTarget::ResponderChain),
+        spec_item("Reset Title", sel!(resetWindowTitle:), "", MenuTarget::ResponderChain),
+    ];
+    for n in 1..=9isize {
+        v.push(MenuEntry::Item {
+            title: format!("Tab {n}"), action: sel!(selectTab:), key: n.to_string(),
+            target: MenuTarget::Delegate, tag: n,
+        });
+    }
+    v
+}
+
+/// Items of the titlebar right-click menu.
+fn titlebar_context_menu_spec() -> Vec<MenuEntry> {
+    vec![
+        spec_item("Set Title\u{2026}", sel!(setWindowTitle:), "", MenuTarget::ContentView),
+        spec_item("Reset Title", sel!(resetWindowTitle:), "", MenuTarget::ContentView),
+    ]
+}
+
+/// Build the AppKit item for a spec entry. `delegate` / `content_view` resolve the explicit targets.
+fn menu_item_from_spec(
+    mtm: MainThreadMarker, e: &MenuEntry, delegate: Option<&AppDelegate>, content_view: Option<&NSView>,
+) -> Retained<NSMenuItem> {
+    match e {
+        MenuEntry::Separator => NSMenuItem::separatorItem(mtm),
+        MenuEntry::Item { title, action, key, target, tag } => {
+            let i = menu_item(mtm, title, *action, key);
+            unsafe {
+                match target {
+                    MenuTarget::Delegate => i.setTarget(delegate.map(|d| -> &AnyObject { d })),
+                    MenuTarget::ContentView => i.setTarget(content_view.map(|v| -> &AnyObject { v })),
+                    MenuTarget::ResponderChain => {}
+                }
+            }
+            if *tag != 0 { i.setTag(*tag); }
+            i
+        }
+    }
+}
+
+/// Set Title flow: read the prefill (borrow released on return), run the modal (`None` = cancel,
+/// else the entered text), then apply the normalized title; `apply` returns false if the window
+/// closed meanwhile. Returns true iff a title was applied.
+fn prompt_custom_title(
+    prefill: impl FnOnce() -> String,
+    run_modal: impl FnOnce(&str) -> Option<String>,
+    apply: impl FnOnce(Option<String>) -> bool,
+) -> bool {
+    let prefill = prefill();
+    match run_modal(&prefill) {
+        Some(text) => apply(normalize_custom_title(&text)),
+        None => false,
+    }
+}
+
+/// Strip control characters and surrounding whitespace; blank -> None.
+fn normalize_custom_title(input: &str) -> Option<String> {
+    let cleaned: String = input.chars().filter(|c| !c.is_control()).collect();
+    let t = cleaned.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+/// (window title, tab title, agent state) from a custom title and the OSC title.
+fn resolve_window_title(custom: Option<&str>, osc: Option<&str>) -> (String, String, AgentState) {
+    let agent = osc.map(split_agent_title).map(|(s, _)| s).unwrap_or(AgentState::None);
+    if let Some(s) = custom.filter(|s| !s.is_empty()) {
+        return (s.to_string(), s.to_string(), agent);
+    }
+    match osc {
+        Some(t) => {
+            let (state, text) = split_agent_title(t);
+            (text.to_string(), short_tab_title(&text), state)
+        }
+        None => ("mTerm".into(), "mTerm".into(), AgentState::None),
+    }
+}
+
+/// Y range (bottom, top) of the titlebar row in window coordinates.
+fn titlebar_band(win_h: f64, content_top: f64, close_btn_y: Option<(f64, f64)>) -> (f64, f64) {
+    match close_btn_y {
+        Some((by0, by1)) if by1 > by0 && win_h >= by1 => {
+            let top_pad = win_h - by1;
+            ((by0 - top_pad).max(content_top), win_h)
+        }
+        _ => (content_top, win_h),
+    }
+}
+
+fn is_titlebar_hit(point: (f64, f64), win_w: f64, y_band: (f64, f64), exclude_max_x: f64) -> bool {
+    win_w > 0.0 && y_band.1 > y_band.0
+        && point.0 >= exclude_max_x && point.0 <= win_w
+        && point.1 >= y_band.0 && point.1 <= y_band.1
+}
+
+fn is_context_click(is_right_down: bool, is_left_down: bool, ctrl_held: bool) -> bool {
+    is_right_down || (is_left_down && ctrl_held)
+}
+
+define_class!(
+    /// Terminal window; right-clicking its titlebar offers Set Title / Reset Title.
+    #[unsafe(super(NSWindow))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MTermWindow"]
+    struct TermWindow;
+
+    impl TermWindow {
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, event: &NSEvent) {
+            let ty = event.r#type();
+            let ctrl = event.modifierFlags().contains(NSEventModifierFlags::Control);
+            if is_context_click(ty == NSEventType::RightMouseDown, ty == NSEventType::LeftMouseDown, ctrl) {
+                if let Some(content_view) = self.contentView() {
+                    let frame = self.frame();
+                    let btn_rect = |b: NSWindowButton| self.standardWindowButton(b).map(|b| b.convertRect_toView(b.bounds(), None));
+                    let close = btn_rect(NSWindowButton::CloseButton);
+                    let exclude_max_x = [close, btn_rect(NSWindowButton::MiniaturizeButton), btn_rect(NSWindowButton::ZoomButton)]
+                        .into_iter().flatten().map(|r| r.origin.x + r.size.width).fold(0.0, f64::max);
+                    let clr = self.contentLayoutRect();
+                    let content_top = clr.origin.y + clr.size.height;
+                    let band = titlebar_band(
+                        frame.size.height, content_top, close.map(|r| (r.origin.y, r.origin.y + r.size.height)));
+                    let p = event.locationInWindow();
+                    if is_titlebar_hit((p.x, p.y), frame.size.width, band, exclude_max_x) {
+                        let mtm = self.mtm();
+                        let menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!(""));
+                        for e in titlebar_context_menu_spec() {
+                            menu.addItem(&menu_item_from_spec(mtm, &e, None, Some(&content_view)));
+                        }
+                        NSMenu::popUpContextMenu_withEvent_forView(&menu, event, &content_view);
+                        return;
+                    }
+                }
+            }
+            unsafe { let _: () = msg_send![super(self), sendEvent: event]; }
+        }
+    }
+);
+
 /// "user@host:~/a/b/c" -> "…/b/c": drop the user@host prefix and keep the last two path parts.
 fn short_tab_title(t: &str) -> String {
     let t = match t.split_once(':') {
@@ -2196,11 +2425,10 @@ fn build_menu(mtm: MainThreadMarker, app: &NSApplication, delegate: &AppDelegate
         unsafe { i.setTarget(Some(delegate)) };
         i
     };
-    add("mTerm", &[
-        menu_item(mtm, "About mTerm", sel!(orderFrontStandardAboutPanel:), ""),
-        targeted("Open Config File\u{2026}", sel!(openConfig:), ","),
-        menu_item(mtm, "Quit mTerm", sel!(terminate:), "q"),
-    ]);
+    let from_spec = |spec: Vec<MenuEntry>| -> Vec<Retained<NSMenuItem>> {
+        spec.iter().map(|e| menu_item_from_spec(mtm, e, Some(delegate), None)).collect()
+    };
+    add("mTerm", &from_spec(mterm_menu_spec()));
     let cfg = crate::config::get();
     let mut shell = vec![
         targeted("New Window", sel!(newWindow:), "n"),
@@ -2257,16 +2485,7 @@ fn build_menu(mtm: MainThreadMarker, app: &NSApplication, delegate: &AppDelegate
         menu_item(mtm, "Previous Prompt", sel!(previousPrompt:), "\u{F700}"),
         menu_item(mtm, "Next Prompt", sel!(nextPrompt:), "\u{F701}"),
     ]);
-    let tabs: Vec<_> = (1..=9).map(|n| {
-        let i = targeted(&format!("Tab {n}"), sel!(selectTab:), &n.to_string());
-        i.setTag(n);
-        i
-    }).collect();
-    let window_menu = add("Window", &[
-        menu_item(mtm, "Minimize", sel!(performMiniaturize:), "m"),
-        menu_item(mtm, "Zoom", sel!(performZoom:), ""),
-    ]);
-    for t in &tabs { window_menu.addItem(t); }
+    let window_menu = add("Window", &from_spec(window_menu_spec()));
     // AppKit adds Show Tab Bar / Merge All Windows / Move Tab to New Window itself.
     app.setWindowsMenu(Some(&window_menu));
     app.setMainMenu(Some(&menubar));
@@ -2334,10 +2553,10 @@ fn open_window(mtm: MainThreadMarker, mode: Open, explicit_profile: Option<Optio
         let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable
             | NSWindowStyleMask::Miniaturizable | NSWindowStyleMask::Resizable;
         let window = unsafe {
-            NSWindow::initWithContentRect_styleMask_backing_defer(
-                mtm.alloc(), NSRect::new(NSPoint::new(200.0, 200.0), NSSize::new(w, h)),
-                style, NSBackingStoreType::Buffered, false,
-            )
+            let this = mtm.alloc::<TermWindow>();
+            let w: Retained<TermWindow> = msg_send![this, initWithContentRect: NSRect::new(NSPoint::new(200.0, 200.0), NSSize::new(w, h)),
+                styleMask: style, backing: NSBackingStoreType::Buffered, defer: false];
+            w.into_super()
         };
         window.setTitle(ns_string!("mTerm"));
         unsafe { window.setReleasedWhenClosed(false) };
@@ -2398,7 +2617,7 @@ fn open_window(mtm: MainThreadMarker, mode: Open, explicit_profile: Option<Optio
             offset: 0, font_pt: theme.font_size, profile_source: source, zoom_offset: 0.0,
             _overlay: overlay, badge_label, accent_bar, drawn: (0, 0), search: None, sel: None, anchor: None, rect_drag: false, scroll_acc: 0.0, scroll_acc_x: 0.0, mouse_btn: None,
             last_mouse_cell: None, last_mouse_mode: MouseMode::Off, keeping_awake: false, last_notify: None,
-            last_draw: std::time::Instant::now(), last_input: None, draw_pending: false, sync_wait: false, blink_on: true, blink_pending: false, agent: AgentState::None, agent_unseen: false, tab_number: None,
+            last_draw: std::time::Instant::now(), last_input: None, draw_pending: false, sync_wait: false, blink_on: true, blink_pending: false, agent: AgentState::None, agent_unseen: false, custom_title: None, tab_number: None,
             autoscroll: 0, autoscroll_pending: false, drag_col: 0,
             marked: String::new(), preedit: Vec::new(), frames: 0, shrunk: false,
             show_retry_pending: false, show_retries: 0,
@@ -3365,5 +3584,237 @@ mod dock_menu_tests {
                   sel!(newWindowWithProfile:), sel!(newTabWithProfile:)] {
             assert!(cls.responds_to(s), "AppDelegate must respond to {s:?}");
         }
+    }
+
+    // ---- zsh menu + custom title (AC-5..AC-9) ----
+    #[test]
+    fn app_delegate_responds_to_install_zsh_integration() {
+        assert!(AppDelegate::class().responds_to(sel!(installZshIntegration:)));
+    }
+
+    #[test]
+    fn normalize_custom_title_cases() {
+        assert_eq!(normalize_custom_title("  build  "), Some("build".to_string()));
+        assert_eq!(normalize_custom_title("a\u{7}b\nc\td"), Some("abcd".to_string()));
+        assert_eq!(normalize_custom_title("\u{1b}[31m x"), Some("[31m x".to_string()));
+        assert_eq!(normalize_custom_title("\u{7} x \u{7}"), Some("x".to_string()));
+        assert_eq!(normalize_custom_title(""), None);
+        assert_eq!(normalize_custom_title(" \t\n\u{7} "), None);
+        assert_eq!(normalize_custom_title("  日本語 ✳ "), Some("日本語 ✳".to_string()));
+    }
+
+    #[test]
+    fn resolve_window_title_custom_pins_window_and_tab() {
+        let (w, t, a) = resolve_window_title(Some("Mine"), Some("user@host:~/a/b/c"));
+        assert_eq!((w.as_str(), t.as_str(), a), ("Mine", "Mine", AgentState::None));
+        let (w, t, a) = resolve_window_title(Some("Mine"), None);
+        assert_eq!((w.as_str(), t.as_str(), a), ("Mine", "Mine", AgentState::None));
+    }
+
+    #[test]
+    fn resolve_window_title_custom_still_extracts_agent_state() {
+        let (w, t, a) = resolve_window_title(Some("Mine"), Some("\u{2733} Claude Code"));
+        assert_eq!((w.as_str(), t.as_str(), a), ("Mine", "Mine", AgentState::Idle));
+        let (_, _, a) = resolve_window_title(Some("Mine"), Some("\u{280B} Claude Code"));
+        assert_eq!(a, AgentState::Working);
+    }
+
+    #[test]
+    fn resolve_window_title_automatic_when_custom_none_or_empty() {
+        for custom in [None, Some("")] {
+            let (w, t, a) = resolve_window_title(custom, Some("user@host:~/a/b/c"));
+            assert_eq!((w.as_str(), t.as_str(), a), ("user@host:~/a/b/c", "…/b/c", AgentState::None));
+            let (w, t, a) = resolve_window_title(custom, Some("\u{2733} Claude Code"));
+            assert_eq!((w.as_str(), t.as_str(), a), ("Claude Code", "Claude Code", AgentState::Idle));
+            let (w, t, a) = resolve_window_title(custom, None);
+            assert_eq!((w.as_str(), t.as_str(), a), ("mTerm", "mTerm", AgentState::None));
+        }
+    }
+
+    #[test]
+    fn term_view_responds_to_title_actions() {
+        let cls = TermView::class();
+        assert!(cls.responds_to(sel!(setWindowTitle:)));
+        assert!(cls.responds_to(sel!(resetWindowTitle:)));
+    }
+
+    #[test]
+    fn term_window_subclasses_nswindow() {
+        let sup = TermWindow::class().superclass().expect("TermWindow has a superclass");
+        assert_eq!(sup, NSWindow::class());
+    }
+
+    #[test]
+    fn titlebar_band_with_and_without_tab_bar() {
+        // no tab bar: content starts right under the titlebar row
+        assert_eq!(titlebar_band(600.0, 568.0, Some((574.0, 592.0))), (568.0, 600.0));
+        // tab bar between content_top and titlebar row is excluded
+        assert_eq!(titlebar_band(600.0, 540.0, Some((574.0, 592.0))), (566.0, 600.0));
+    }
+
+    #[test]
+    fn titlebar_band_falls_back_to_content_top() {
+        assert_eq!(titlebar_band(600.0, 568.0, None), (568.0, 600.0));
+        assert_eq!(titlebar_band(600.0, 568.0, Some((592.0, 574.0))), (568.0, 600.0));
+        assert_eq!(titlebar_band(580.0, 540.0, Some((574.0, 592.0))), (540.0, 580.0));
+    }
+
+    #[test]
+    fn titlebar_hit_classification() {
+        let band = (566.0, 600.0);
+        let excl = 70.0; // right edge of traffic lights
+        assert!(is_titlebar_hit((300.0, 585.0), 800.0, band, excl));
+        assert!(is_titlebar_hit((70.0, 566.0), 800.0, band, excl)); // inclusive edges
+        assert!(is_titlebar_hit((800.0, 600.0), 800.0, band, excl));
+        assert!(!is_titlebar_hit((300.0, 550.0), 800.0, band, excl)); // tab bar
+        assert!(!is_titlebar_hit((300.0, 200.0), 800.0, band, excl)); // content
+        assert!(!is_titlebar_hit((30.0, 585.0), 800.0, band, excl)); // traffic lights
+        assert!(!is_titlebar_hit((801.0, 585.0), 800.0, band, excl)); // out of bounds
+        assert!(!is_titlebar_hit((300.0, 601.0), 800.0, band, excl));
+        assert!(!is_titlebar_hit((300.0, 585.0), 0.0, band, excl)); // zero width
+        assert!(!is_titlebar_hit((300.0, 585.0), 800.0, (600.0, 600.0), excl)); // empty band
+    }
+
+    #[test]
+    fn context_click_truth_table() {
+        assert!(!is_context_click(false, false, false));
+        assert!(!is_context_click(false, false, true));
+        assert!(!is_context_click(false, true, false));
+        assert!(is_context_click(false, true, true));
+        assert!(is_context_click(true, false, false));
+        assert!(is_context_click(true, false, true));
+        assert!(is_context_click(true, true, false));
+        assert!(is_context_click(true, true, true));
+    }
+
+    #[test]
+    fn resolve_window_title_pins_verbatim_and_handles_tmux_osc() {
+        let (w, t, a) = resolve_window_title(Some("user@host:~/a/b/c"), Some("other"));
+        assert_eq!((w.as_str(), t.as_str(), a), ("user@host:~/a/b/c", "user@host:~/a/b/c", AgentState::None));
+        let osc = "sess:0:bash - \"\u{2733} Claude Code\" ";
+        let (w, t, a) = resolve_window_title(None, Some(osc));
+        assert_eq!(a, AgentState::Idle);
+        assert_eq!(w, "sess:0:bash - \"Claude Code\" ");
+        assert_eq!(t, "sess:0:bash - \"Claude Code\" ");
+        let (w, t, a) = resolve_window_title(Some("user@host:~/a/b/c"), Some(osc));
+        assert_eq!((w.as_str(), t.as_str(), a), ("user@host:~/a/b/c", "user@host:~/a/b/c", AgentState::Idle));
+    }
+
+    fn item<'a>(spec: &'a [MenuEntry], title: &str) -> (usize, &'a MenuEntry) {
+        spec.iter().enumerate().find(|(_, e)| matches!(e, MenuEntry::Item { title: t, .. } if t == title))
+            .unwrap_or_else(|| panic!("menu has {title:?}"))
+    }
+
+    fn entry(title: &str, action: Sel, key: &str, target: MenuTarget) -> MenuEntry {
+        MenuEntry::Item { title: title.to_string(), action, key: key.to_string(), target, tag: 0 }
+    }
+
+    fn fn_body<'a>(src: &'a str, sig: &str, end: &str) -> &'a str {
+        let src = &src[..src.find("mod dock_menu_tests").unwrap()];
+        let start = src.find(sig).unwrap_or_else(|| panic!("source has {sig}"));
+        let rest = &src[start..];
+        &rest[..rest.find(end).unwrap_or(rest.len())]
+    }
+
+    #[test]
+    fn mterm_menu_has_install_zsh_integration_below_open_config() {
+        let spec = mterm_menu_spec();
+        let (cfg_i, _) = item(&spec, "Open Config File\u{2026}");
+        let (i, e) = item(&spec, "Install Zsh Integration\u{2026}");
+        assert_eq!(i, cfg_i + 1);
+        assert_eq!(e, &entry("Install Zsh Integration\u{2026}", sel!(installZshIntegration:), "", MenuTarget::Delegate));
+    }
+
+    #[test]
+    fn window_menu_has_title_items_after_zoom_separator_before_tabs() {
+        let spec = window_menu_spec();
+        let (zoom, _) = item(&spec, "Zoom");
+        let (set, e) = item(&spec, "Set Title\u{2026}");
+        let (reset, r) = item(&spec, "Reset Title");
+        let (tab1, _) = item(&spec, "Tab 1");
+        assert_eq!(e, &entry("Set Title\u{2026}", sel!(setWindowTitle:), "I", MenuTarget::ResponderChain));
+        assert_eq!(r, &entry("Reset Title", sel!(resetWindowTitle:), "", MenuTarget::ResponderChain));
+        assert!(spec[zoom + 1..set].contains(&MenuEntry::Separator), "separator between Zoom and Set Title");
+        assert!(zoom < set && set < reset && reset < tab1);
+        item(&spec, "Minimize");
+        for n in 1..=9isize {
+            let title = format!("Tab {n}");
+            let (i, e) = item(&spec, &title);
+            assert!(i > reset, "{title} after Reset Title");
+            assert_eq!(e, &MenuEntry::Item {
+                title: title.clone(), action: sel!(selectTab:), key: n.to_string(),
+                target: MenuTarget::Delegate, tag: n,
+            });
+        }
+    }
+
+    #[test]
+    fn menus_are_built_from_their_specs() {
+        let src = include_str!("view.rs");
+        let build = fn_body(src, "fn build_menu(", "\n}\n");
+        assert!(build.contains("mterm_menu_spec()"), "build_menu must use mterm_menu_spec()");
+        assert!(build.contains("window_menu_spec()"), "build_menu must use window_menu_spec()");
+    }
+
+    #[test]
+    fn set_window_title_uses_prompt_custom_title() {
+        let src = include_str!("view.rs");
+        let body = fn_body(src, "fn set_window_title(", "\n        }\n");
+        assert!(body.contains("prompt_custom_title("), "set_window_title must call prompt_custom_title(");
+    }
+
+    #[test]
+    fn term_window_send_event_uses_titlebar_context_menu_spec() {
+        let src = include_str!("view.rs");
+        let body = fn_body(src, "struct TermWindow;", "\n);");
+        assert!(body.contains("titlebar_context_menu_spec()"), "TermWindow must build its menu from titlebar_context_menu_spec()");
+    }
+
+    #[test]
+    fn titlebar_context_menu_items_target_content_view() {
+        assert_eq!(titlebar_context_menu_spec(), vec![
+            entry("Set Title\u{2026}", sel!(setWindowTitle:), "", MenuTarget::ContentView),
+            entry("Reset Title", sel!(resetWindowTitle:), "", MenuTarget::ContentView),
+        ]);
+    }
+
+    #[test]
+    fn open_window_builds_term_window() {
+        let src = include_str!("view.rs");
+        let body = &src[src.find("fn open_window(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("alloc::<TermWindow>()") || body.contains("TermWindow::alloc"), "open_window must allocate a TermWindow");
+    }
+
+    #[test]
+    fn prompt_custom_title_drops_borrow_before_modal_and_reacquires_after() {
+        use std::cell::RefCell;
+        let state = RefCell::new(Some("old".to_string()));
+        let mut applied = None;
+        let ok = prompt_custom_title(
+            || state.borrow().clone().unwrap_or_default(),
+            |prefill| {
+                assert_eq!(prefill, "old");
+                assert!(state.try_borrow_mut().is_ok(), "WINS borrow must be released before run_modal");
+                Some("  new\u{7} ".to_string())
+            },
+            |t| { *state.borrow_mut() = t.clone(); applied = t; true },
+        );
+        assert!(ok);
+        assert_eq!(applied.as_deref(), Some("new"));
+        assert_eq!(state.borrow().as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn prompt_custom_title_cancel_and_closed_window() {
+        let mut called = false;
+        assert!(!prompt_custom_title(|| String::new(), |_| None, |_| { called = true; true }));
+        assert!(!called, "cancel must not apply");
+        // blank input applies None (reset)
+        let mut got = Some("x".to_string());
+        assert!(prompt_custom_title(|| "p".into(), |_| Some("  ".into()), |t| { got = t; true }));
+        assert_eq!(got, None);
+        // window closed during the modal: apply reports false
+        assert!(!prompt_custom_title(|| String::new(), |_| Some("t".into()), |_| false));
     }
 }

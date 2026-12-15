@@ -2,7 +2,8 @@
 # C = command output start, D = command finished.
 # They let the terminal repaint your prompt exactly when the window is resized.
 [[ -o interactive ]] || return 0
-[[ -n $_MTERM_ZSH_INTEGRATED ]] && return 0
+[[ ${TERM-} == dumb ]] && return 0
+[[ -n ${_MTERM_ZSH_INTEGRATED-} ]] && return 0
 typeset -g _MTERM_ZSH_INTEGRATED=1
 typeset -g _mterm_ran=
 
@@ -60,14 +61,44 @@ _mterm_vi_backward_delete_char() {
   zle .vi-backward-delete-char -- "$@"
 }
 
+_mterm_wrap_bdc() {
+  setopt localoptions
+  if [[ -n $LBUFFER && ${LBUFFER[-1]} != [$'\u200d'$'\u20e3'$'\ufe00'-$'\ufe0f'] ]]; then
+    setopt nocombiningchars
+  fi
+  zle _mterm_orig_bdc -- "$@"
+}
+
+_mterm_wrap_vbdc() {
+  setopt localoptions
+  if [[ -n $LBUFFER && ${LBUFFER[-1]} != [$'\u200d'$'\u20e3'$'\ufe00'-$'\ufe0f'] ]]; then
+    setopt nocombiningchars
+  fi
+  zle _mterm_orig_vbdc -- "$@"
+}
+
+# Install on widget $1: builtin -> our function $2; an existing user widget -> keep it under the
+# alias $4 and wrap it with $3; ours already -> skip.
+_mterm_install_bs() {
+  local w=$1 builtin_fn=$2 wrap_fn=$3 orig=$4 cur=${widgets[$1]-}
+  case $cur in
+    builtin) zle -N $w $builtin_fn ;;
+    user:_mterm_*) ;;
+    user:*)
+      [[ -z ${widgets[$orig]+1} ]] || return 0
+      zle -A $w $orig && zle -N $w $wrap_fn ;;
+  esac
+  return 0
+}
+
 _mterm_setup_backspace() {
   emulate -L zsh
   [[ -o zle ]] || return 0
   [[ -z ${MTERM_NO_CODEPOINT_BACKSPACE-} ]] || return 0
   zmodload zsh/zleparameter 2>/dev/null || return 0
-  [[ ${widgets[backward-delete-char]-} == builtin ]] && zle -N backward-delete-char _mterm_backward_delete_char
-  [[ ${widgets[vi-backward-delete-char]-} == builtin ]] && zle -N vi-backward-delete-char _mterm_vi_backward_delete_char
+  _mterm_install_bs backward-delete-char _mterm_backward_delete_char _mterm_wrap_bdc _mterm_orig_bdc
+  _mterm_install_bs vi-backward-delete-char _mterm_vi_backward_delete_char _mterm_wrap_vbdc _mterm_orig_vbdc
   return 0
 }
 _mterm_setup_backspace
-unfunction _mterm_setup_backspace
+unfunction _mterm_setup_backspace _mterm_install_bs

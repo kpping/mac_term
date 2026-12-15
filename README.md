@@ -277,6 +277,22 @@ Notes:
   freeze a pane.
 - mTerm has no native split panes or `tmux -CC` control mode (yet).
 
+### Shell integration inside tmux
+
+mTerm's zsh integration (prompt marks, working directory, codepoint-level backspace) is set up
+through `ZDOTDIR`, which tmux panes do not inherit the same way. To get it inside tmux, add this at
+the end of `${ZDOTDIR:-~}/.zshrc` (`$ZDOTDIR/.zshrc` when `ZDOTDIR` is set, otherwise `~/.zshrc`),
+after plugins and prompt themes:
+
+```zsh
+[[ -r "$HOME/Library/Application Support/mterm/shell-integration/zsh/mterm-integration.zsh" ]] && \
+  source "$HOME/Library/Application Support/mterm/shell-integration/zsh/mterm-integration.zsh"
+```
+
+It runs unconditionally in any interactive, non-`dumb` zsh that sources that `.zshrc` (tmux panes,
+`exec zsh`, `omz reload`, other terminals). Set `MTERM_NO_CODEPOINT_BACKSPACE=1` to opt out of
+codepoint-level backspace.
+
 ## Benchmarks
 
 `bench/workload.sh` generates output and `bench/profile.sh` samples a terminal's CPU, peak memory

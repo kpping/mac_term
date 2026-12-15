@@ -699,19 +699,37 @@ mod zsh_backspace_tests {
     use crate::term::{Term, WIDE_CONT};
     use std::time::{Duration, Instant};
 
+    struct Cfg<'a> {
+        root_sub: &'a str, zshenv: &'a str, zprofile: &'a str, rc_dir: &'a str, rc: &'a str,
+        no_orig_zdotdir: bool, expect_integrated: bool, env: Vec<(&'a str, &'a str)>,
+    }
+    impl Default for Cfg<'_> {
+        fn default() -> Self {
+            Cfg { root_sub: "", zshenv: "", zprofile: "", rc_dir: "", rc: "", no_orig_zdotdir: false, expect_integrated: true, env: vec![] }
+        }
+    }
+
     struct Z { pty: Pty, term: Term, parser: vte::Parser, buf: Vec<u8>, raw: Vec<u8>, tmp: std::path::PathBuf }
 
     impl Drop for Z { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.tmp); } }
 
     impl Z {
         /// Launch the real injected /bin/zsh with a temp HOME whose .zshrc is `PS1='> '` + `setopt COMBINING_CHARS` + `extra_rc`.
-        fn start(tag: &str, extra_rc: &str) -> Z {
+        fn start(tag: &str, extra_rc: &str) -> Z { Z::start_cfg(tag, Cfg::default(), extra_rc) }
+
+        fn start_cfg(tag: &str, cfg: Cfg, extra_rc: &str) -> Z {
             use crate::integration::plan_for;
             let tmp = std::env::temp_dir().join(format!("mterm-test-{}-bs-{tag}", std::process::id()));
             let _ = std::fs::remove_dir_all(&tmp);
             std::fs::create_dir_all(&tmp).unwrap();
-            std::fs::write(tmp.join(".zshrc"), format!("PS1='> '\nsetopt COMBINING_CHARS\n{extra_rc}\n")).unwrap();
-            let plan = plan_for("/bin/zsh", &tmp.join("cache"));
+            if !cfg.zshenv.is_empty() { std::fs::write(tmp.join(".zshenv"), cfg.zshenv).unwrap(); }
+            if !cfg.zprofile.is_empty() { std::fs::write(tmp.join(".zprofile"), cfg.zprofile).unwrap(); }
+            let rc_dir = if cfg.rc_dir.is_empty() { tmp.clone() } else { tmp.join(cfg.rc_dir) };
+            std::fs::create_dir_all(&rc_dir).unwrap();
+            let rc = if cfg.rc.is_empty() { format!("PS1='> '\nsetopt COMBINING_CHARS\n{extra_rc}\n") } else { format!("{}\n{extra_rc}\n", cfg.rc) };
+            std::fs::write(rc_dir.join(".zshrc"), rc).unwrap();
+            let root = tmp.join(if cfg.root_sub.is_empty() { "cache" } else { cfg.root_sub });
+            let plan = plan_for("/bin/zsh", &root);
             assert!(plan.integration.is_some(), "zsh integration not applied (is MTERM_NO_INTEGRATION set in your environment?)");
             let mut env = plan.env.clone();
             env.push(("HOME".into(), tmp.to_string_lossy().into_owned()));
@@ -719,12 +737,25 @@ mod zsh_backspace_tests {
             env.push(("LC_ALL".into(), "en_US.UTF-8".into()));
             // Do not inherit the developer's settings: the user's rc chain is only our temp HOME, and the
             // opt-out is explicitly off unless a test's .zshrc turns it on.
-            env.push(("MTERM_ORIG_ZDOTDIR".into(), tmp.to_string_lossy().into_owned()));
+            env.retain(|(k, _)| k != "MTERM_ORIG_ZDOTDIR");
+            if cfg.no_orig_zdotdir { env.push(("MTERM_ORIG_ZDOTDIR".into(), String::new())); }
+            else { env.push(("MTERM_ORIG_ZDOTDIR".into(), tmp.to_string_lossy().into_owned())); }
             env.push(("MTERM_NO_CODEPOINT_BACKSPACE".into(), String::new()));
+            for (k, v) in cfg.env { env.push((k.into(), v.into())); }
             let pty = Pty::spawn_with(&plan.program, &plan.argv, &env, None, 80, 24, 0, 0).unwrap();
             let mut z = Z { pty, term: Term::new(80, 24, 1000), parser: vte::Parser::new(), buf: vec![0u8; 8192], raw: Vec::new(), tmp };
-            z.wait("the initial prompt", 10, |z| z.term.integrated && z.term.at_prompt && z.row(z.term.cur_row) == ">");
+            if cfg.expect_integrated {
+                z.wait("the initial prompt", 10, |z| z.term.integrated && z.term.at_prompt && z.row(z.term.cur_row) == ">");
+            } else {
+                z.wait("the initial prompt (not integrated)", 10, |z| z.row(z.term.cur_row) == ">");
+            }
             z
+        }
+
+        /// Send a command and wait for a marker output line (does not require OSC 133 prompt marks).
+        fn run_plain(&mut self, cmd: &str, marker: &str) {
+            self.send(format!("{cmd}\r").as_bytes());
+            self.wait(&format!("marker {marker:?}"), 8, |z| z.has_line(marker));
         }
 
         fn pump(&mut self, ms: u64) {
@@ -936,9 +967,15 @@ mod zsh_backspace_tests {
         z.enter_expect("ที HIT=1");
         drop(z);
 
-        // ---- a user's own wrapper is left alone
+        // ---- a pre-integration user wrapper is chained: it still runs AND codepoint backspace works
         let mut z = Z::start("userwrap", "_user_bdc() { _user_hit=1; zle .backward-delete-char -- \"$@\"; }\nzle -N backward-delete-char _user_bdc");
-        z.run("zmodload zsh/zleparameter; echo \"W=$widgets[backward-delete-char]\"", "W=user:_user_bdc");
+        z.run("zmodload zsh/zleparameter; echo \"W=$widgets[backward-delete-char]\"", "W=user:_mterm_wrap_bdc");
+        z.send("echo ใช่".as_bytes());
+        z.expect_row("> echo ใช่", 9);
+        z.send(b"\x7f");
+        z.expect_row("> echo ใช", 9);
+        z.send(" HIT=$_user_hit".as_bytes());
+        z.enter_expect("ใช HIT=1");
         drop(z);
 
         // ---- a custom keybinding is untouched
@@ -954,5 +991,202 @@ mod zsh_backspace_tests {
         z.send(b"\x7f");
         z.expect_row("> echo ใ", 8);
         z.enter_expect("ใ");
+    }
+
+    // ---------------- AC3 additions
+
+    #[test]
+    fn injected_zsh_preexisting_vi_wrapper_is_chained() {
+        let mut z = Z::start("viwrap", "_user_vbdc() { _user_vhit=1; zle .vi-backward-delete-char -- \"$@\"; }\nzle -N vi-backward-delete-char _user_vbdc\nbindkey -v\nKEYTIMEOUT=1");
+        z.run("zmodload zsh/zleparameter; echo \"W=$widgets[vi-backward-delete-char]\"", "W=user:_mterm_wrap_vbdc");
+        z.send("echo ใช่".as_bytes());
+        z.expect_row("> echo ใช่", 9);
+        z.send(b"\x7f");
+        z.expect_row("> echo ใช", 9);
+        z.send(" HIT=$_user_vhit".as_bytes());
+        z.enter_expect("ใช HIT=1");
+    }
+
+    #[test]
+    fn injected_zsh_preexisting_zle_r_wrapper_leaves_no_hex_markup_on_screen() {
+        let mut z = Z::start("prezler", "_user_bdc() { zle .backward-delete-char -- \"$@\"; zle -R; }\nzle -N backward-delete-char _user_bdc");
+        z.send("echo ที่".as_bytes());
+        z.expect_row("> echo ที่", 8);
+        z.send(b"\x7f");
+        z.expect_row("> echo ที", 8);
+        z.pump(300);
+        assert_eq!(z.row(z.term.cur_row), "> echo ที");
+        assert!(!z.all().contains("<0e"), "hex markup left on the final screen:\n{}", z.all());
+    }
+
+    #[test]
+    fn injected_zsh_resourcing_integration_is_idempotent() {
+        let mut z = Z::start("resource", "_user_bdc() { _user_hit=1; zle .backward-delete-char -- \"$@\"; }\nzle -N backward-delete-char _user_bdc");
+        let path = z.tmp.join("cache/zsh/mterm-integration.zsh").to_string_lossy().into_owned();
+        z.run("zmodload zsh/zleparameter; echo \"W0=$widgets[backward-delete-char] O0=$widgets[_mterm_orig_bdc]\"", "W0=user:_mterm_wrap_bdc O0=user:_user_bdc");
+        z.run(&format!("unset _MTERM_ZSH_INTEGRATED; source '{path}'; echo \"W1=$widgets[backward-delete-char] O1=$widgets[_mterm_orig_bdc]\""), "W1=user:_mterm_wrap_bdc O1=user:_user_bdc");
+        // layer another wrapper on top, then re-source again
+        z.run(&format!("zle -A backward-delete-char _t_o; _t_w() {{ zle _t_o -- \"$@\"; }}; zle -N backward-delete-char _t_w; unset _MTERM_ZSH_INTEGRATED; source '{path}'; echo \"W2=$widgets[backward-delete-char] O2=$widgets[_mterm_orig_bdc]\""), "W2=user:_t_w O2=user:_user_bdc");
+        z.send("echo ใช่".as_bytes());
+        z.expect_row("> echo ใช่", 9);
+        z.send(b"\x7f");
+        z.expect_row("> echo ใช", 9);
+        z.send(" HIT=$_user_hit".as_bytes());
+        z.enter_expect("ใช HIT=1");
+        assert!(!z.all().contains("maximum nested function level"), "recursion:\n{}", z.all());
+    }
+
+    #[test]
+    fn injected_zsh_preexisting_wrapper_deletes_whole_emoji_vs16_cluster() {
+        let mut z = Z::start("preemoji", "_user_bdc() { zle .backward-delete-char -- \"$@\"; }\nzle -N backward-delete-char _user_bdc");
+        z.send("echo X\u{2764}\u{FE0F}".as_bytes());
+        z.wait("echo X❤️ typed", 5, |z| z.row(z.term.cur_row).starts_with("> echo X\u{2764}"));
+        z.send(b"\x7f");
+        z.wait("> echo X", 5, |z| z.row(z.term.cur_row) == "> echo X");
+        assert!(!z.row(z.term.cur_row).contains('\u{2764}'), "no stranded ❤: {:?}", z.row(z.term.cur_row));
+    }
+
+    // ---------------- AC2
+
+    #[test]
+    fn injected_zsh_works_with_space_in_root_and_shwordsplit() {
+        let cfg = Cfg {
+            root_sub: "Application Support/mterm/shell-integration",
+            zshenv: "setopt shwordsplit\n",
+            zprofile: "ZPROFILE_MARK=1\n",
+            ..Cfg::default()
+        };
+        let mut z = Z::start_cfg("sp ace", cfg, "");
+        assert!(z.term.integrated, "OSC 133 must be active");
+        z.run("echo \"ZP=$ZPROFILE_MARK\"", "ZP=1");
+        z.send("echo ใช่".as_bytes());
+        z.expect_row("> echo ใช่", 9);
+        z.send(b"\x7f");
+        z.expect_row("> echo ใช", 9);
+        z.enter_expect("ใช");
+    }
+
+    // ---------------- AC5
+
+    #[test]
+    fn injected_zsh_term_dumb_is_not_integrated() {
+        let cfg = Cfg { expect_integrated: false, env: vec![("TERM", "dumb")], ..Cfg::default() };
+        let mut z = Z::start_cfg("dumb", cfg, "TERM=dumb\nsetopt zle");
+        z.run_plain("zmodload zsh/zleparameter; echo \"I=${_MTERM_ZSH_INTEGRATED-unset} W=${widgets[backward-delete-char]-none}\"", "I=unset W=builtin");
+        z.run_plain("[[ $PS1 == *133*B* ]] && echo PS1_MARKED || echo PS1_PLAIN", "PS1_PLAIN");
+    }
+
+    #[test]
+    fn injected_zsh_unset_term_with_nounset_is_clean() {
+        let mut z = Z::start("nounset", "unset TERM\nsetopt nounset");
+        z.run("zmodload zsh/zleparameter; echo \"I=$_MTERM_ZSH_INTEGRATED W=$widgets[backward-delete-char]\"", "I=1 W=user:_mterm_backward_delete_char");
+        z.send("echo ใช่".as_bytes());
+        z.expect_row("> echo ใช่", 9);
+        z.send(b"\x7f");
+        z.expect_row("> echo ใช", 9);
+        assert!(!z.all().contains("parameter not set"), "nounset error:\n{}", z.all());
+    }
+
+    // ---------------- AC6
+
+    #[test]
+    fn injected_zsh_honors_xdg_zdotdir_from_zshenv() {
+        let cfg = Cfg {
+            zshenv: "export ZDOTDIR=\"${ZDOTDIR:-$HOME/.config/zsh}\"\n",
+            rc_dir: ".config/zsh",
+            rc: "PS1='> '; setopt COMBINING_CHARS; XDG_LOADED=1",
+            no_orig_zdotdir: true,
+            ..Cfg::default()
+        };
+        let mut z = Z::start_cfg("xdg", cfg, "");
+        assert!(z.term.integrated, "OSC 133 must be active");
+        z.run("echo \"X=$XDG_LOADED\"", "X=1");
+        z.run("[[ $ZDOTDIR == $HOME/.config/zsh ]] && echo ZD_OK || echo \"ZD_BAD=$ZDOTDIR\"", "ZD_OK");
+        z.send("echo ใช่".as_bytes());
+        z.expect_row("> echo ใช่", 9);
+        z.send(b"\x7f");
+        z.expect_row("> echo ใช", 9);
+        z.enter_expect("ใช");
+    }
+}
+
+/// AC4: manual sourcing inside an isolated tmux server (skipped when tmux is not installed).
+#[cfg(test)]
+mod zsh_tmux_tests {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    struct Tmux { sock: String, home: std::path::PathBuf }
+    impl Tmux {
+        fn cmd(&self) -> Command {
+            let mut c = Command::new("tmux");
+            c.args(["-u", "-L", &self.sock, "-f", "/dev/null"]);
+            c.env("HOME", &self.home).env("LC_ALL", "en_US.UTF-8").env("LANG", "en_US.UTF-8")
+                .env_remove("ZDOTDIR").env_remove("MTERM_ORIG_ZDOTDIR").env_remove("MTERM_NO_CODEPOINT_BACKSPACE").env_remove("TMUX");
+            c.stdin(Stdio::null());
+            c
+        }
+        fn keys(&self, literal: bool, k: &str) {
+            let mut c = self.cmd();
+            c.arg("send-keys").args(["-t", "t"]);
+            if literal { c.arg("-l"); }
+            c.arg(k);
+            assert!(c.status().unwrap().success());
+        }
+        fn first_line(&self) -> String {
+            let out = self.cmd().args(["capture-pane", "-p", "-t", "t"]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").trim_end().to_string()
+        }
+        fn wait_line(&self, want: &str) {
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                if self.first_line() == want { return; }
+                assert!(Instant::now() < end, "timeout waiting for pane line {want:?}; got {:?}", self.first_line());
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+    }
+    impl Drop for Tmux {
+        fn drop(&mut self) {
+            let _ = self.cmd().arg("kill-server").status();
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
+    #[test]
+    fn manual_sourcing_in_tmux_deletes_combining_marks_per_codepoint() {
+        if Command::new("tmux").arg("-V").stdout(Stdio::null()).stderr(Stdio::null()).status().map_or(true, |s| !s.success()) {
+            eprintln!("tmux not installed; skipping");
+            return;
+        }
+        let pid = std::process::id();
+        let home = std::env::temp_dir().join(format!("mterm-test-{pid}-tmux"));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        // Install the scripts exactly where mTerm puts them, then source the file by hand.
+        let root = crate::integration::integration_root_for(Some(&home));
+        let plan = crate::integration::plan_for("/bin/zsh", &root);
+        assert!(plan.integration.is_some(), "zsh integration not applied (is MTERM_NO_INTEGRATION set?)");
+        // The documented snippet from the README, literally (the shell expands $HOME).
+        std::fs::write(home.join(".zshrc"), concat!(
+            "PS1='> '\nsetopt COMBINING_CHARS\nbindkey -e\n",
+            "[[ -r \"$HOME/Library/Application Support/mterm/shell-integration/zsh/mterm-integration.zsh\" ]] && \\\n",
+            "  source \"$HOME/Library/Application Support/mterm/shell-integration/zsh/mterm-integration.zsh\"\n")).unwrap();
+        let t = Tmux { sock: format!("mterm-test-{pid}"), home };
+        let st = t.cmd().args(["new-session", "-d", "-s", "t", "-x", "80", "-y", "24", "/bin/zsh -i"]).status().unwrap();
+        assert!(st.success());
+        t.wait_line(">");
+        t.keys(true, "ใช่");
+        t.wait_line("> ใช่");
+        t.keys(false, "BSpace");
+        t.wait_line("> ใช");
+        t.keys(false, "BSpace");
+        t.wait_line("> ใ");
+        t.keys(false, "C-u");
+        t.wait_line(">");
+        t.keys(true, "ที่");
+        t.wait_line("> ที่");
+        t.keys(false, "BSpace");
+        t.wait_line("> ที");
     }
 }
